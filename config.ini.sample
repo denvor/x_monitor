@@ -15,3 +15,8 @@ retry_delay = 3
 proxy = false
 # proxy = http://127.0.0.1:20171   # 取消注释并填入实际地址
 user_data_dir = /tmp/xmonitor-chrome
+
+[rss]
+; 第一优先数据源：Nitter RSS 实例（免登录），逗号分隔按序轮换，全败自动回退浏览器
+enabled = false
+instances = 

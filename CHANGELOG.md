@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.14] - 2026-12-06
+
+### Added
+- **Nitter RSS 第一优先数据源**（`[rss]` 配置节：enabled + 实例列表按序轮换）：`parse_rss`（RSS 2.0 → 候选行，链接归一 x.com、pubDate 归一 ISO）、`fetch_rss_handle`（双轮轮换，实例偶发 503 实盘存在，靠二轮兜底）、`hydrate_tweets`（逐条 syndication 补全整正文，取不到沿用 RSS 截断文本兜底）。时间线与 Alpha 楼内回复均改为 RSS 优先（回复走 `with_replies` feed，父帖判定仍由 syndication 把关，管线复用）；RSS 命中即数据健康，零浏览器启动；RSS 全灭自动回退既有浏览器链路，行为与 v4.13 完全一致
+- **抓取窗口 3 → 20**：RSS 每页 20 条 + 数值水位去重，结构性缓解「3 条窗口挤出 + 水位永久跳过」缺陷（2026-10-14 事故类）；首跑仍限 `fetch_count` 条防历史刷屏
+- **链路失效告警**（`FeishuNotifier.send_alert` 橙色卡片）：全部账号在 RSS 与浏览器双通道均 FAIL 时告警，消灭此前「连续静默失败无感知」盲区（2026-12-05 实盘：cookie 会话被 X 吊销后连续 12 轮全败、期间 @binancezh 一帖漏推，无任何告警）
+- 实盘验证（2026-12-06）：浏览器链路死亡状态下 RSS 首轮跑通，自动补推 12-05 漏掉的抗量子公告及当日新帖；kareem.one 为当前唯一稳定公共实例（另两家从本网络不可达），实例已配置化便于热换
+- 新增 22 个单测（97 个全绿）
+
 ## [4.13] - 2026-11-12
 
 ### Added

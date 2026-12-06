@@ -9,6 +9,8 @@ Uses nodriver to take over an already-logged-in Chrome browser
 
 import asyncio
 import configparser
+import email.utils
+import html
 import json
 import logging
 import math
@@ -18,6 +20,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+from xml.etree import ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -337,6 +340,105 @@ def fetch_tweet_meta(tweet_id: str, proxy: Optional[str]) -> Optional[dict]:
         return None
 
 
+# ── Nitter RSS Fetching ─────────────────────────────────────────────
+# 免登录、免浏览器的第一优先数据源（2026-12-06 实盘：公共 Nitter 仅个别存活，
+# 实例列表须可配置轮换）。RSS 提供 20 条窗口，优于浏览器路径的 3 条抓取窗口。
+
+RSS_GET_TIMEOUT = 15
+RSS_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+_DC_NS = "{http://purl.org/dc/elements/1.1/}"
+
+
+def _rss_get(url: str, proxy: Optional[str], timeout: int = RSS_GET_TIMEOUT) -> Optional[str]:
+    """GET 单个 RSS 页（可走代理）。任何失败返回 None，由调用方轮换实例。"""
+    try:
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        req = Request(url, headers={"User-Agent": RSS_UA})
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except Exception as e:
+        log(f"[RSS] 请求失败 {url}: {e}")
+        return None
+
+
+def parse_rss(xml_text: str) -> list[dict]:
+    """解析 Nitter RSS 2.0 → 候选行 [{id, handle, text, link, pub_time}]，保持源序（新→旧）。
+
+    正文优先取 description 各 <p> 段拼接（Nitter 将推文长文截断在 <p> 内，
+    完整正文由调用方经 hydrate_tweets/syndication 补齐），无 <p> 时回退 title。
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    rows: list[dict] = []
+    for it in root.iter("item"):
+        rid = (it.findtext("guid") or "").strip()
+        if not rid.isdigit():
+            continue
+        handle = (it.findtext(_DC_NS + "creator") or "").lstrip("@").strip()
+        link = f"https://x.com/{handle}/status/{rid}" if handle else \
+            (it.findtext("link") or "").split("#")[0]
+        desc = it.findtext("description") or ""
+        parts = [html.unescape(re.sub("<[^>]+>", "", p)).strip()
+                 for p in re.findall(r"<p[^>]*>(.*?)</p>", desc, re.S)]
+        parts = [p for p in parts if p]
+        text = "\n".join(parts) if parts else html.unescape(
+            (it.findtext("title") or "")).strip()
+        pub_iso = ""
+        try:
+            pub = (it.findtext("pubDate") or "").strip()
+            if pub:
+                pub_iso = email.utils.parsedate_to_datetime(pub).isoformat()
+        except (TypeError, ValueError):
+            pass
+        rows.append({"id": rid, "handle": handle, "text": text,
+                     "link": link, "pub_time": pub_iso})
+    return rows
+
+
+def fetch_rss_handle(handle: str, instances: list[str],
+                     proxy: Optional[str] = None,
+                     with_replies: bool = False) -> Optional[list[dict]]:
+    """按实例顺序轮换抓取账号 feed。空 feed 与请求失败均视为该实例不可用。
+
+    返回候选行列表（新→旧）；两轮轮换后仍无数据返回 None（调用方决定回退浏览器路径）。
+    """
+    suffix = "/with_replies" if with_replies else ""
+    for _round in range(2):  # 偶发 503（实例账号池限流）靠二轮重试兜（实盘 2026-12-06）
+        for inst in instances:
+            xml_text = _rss_get(f"https://{inst}/{handle}{suffix}/rss", proxy)
+            if not xml_text:
+                continue
+            rows = parse_rss(xml_text)
+            if rows:
+                log(f"[RSS] @{handle}{' 回复' if with_replies else ''}: {len(rows)} 条（{inst}）")
+                return rows
+    return None
+
+
+def hydrate_tweets(rows: list[dict], proxy: Optional[str] = None) -> list[Tweet]:
+    """逐行经 syndication 补全整正文与发布时间；取不到时沿用 RSS 截断文本兜底。"""
+    out: list[Tweet] = []
+    for r in rows:
+        text, pub = r["text"], r["pub_time"]
+        meta = fetch_tweet_meta(r["id"], proxy)
+        if meta and meta.get("text"):
+            text = meta["text"]
+            created = (meta.get("created_at") or "").replace("Z", "+00:00")
+            if created:
+                try:
+                    pub = datetime.fromisoformat(created).isoformat()
+                except ValueError:
+                    pub = created
+        out.append(Tweet(id=r["id"], text=text, link=r["link"], pub_time=pub))
+    return out
+
+
 def _parse_proxy(value: Optional[str]) -> Optional[str]:
     """Parse proxy config value.
 
@@ -359,6 +461,8 @@ class Config:
     retry_delay: int
     proxy: Optional[str] = None
     user_data_dir: str = "/tmp/xmonitor-chrome"
+    rss_enabled: bool = False
+    rss_instances: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls, config_path: Optional[str] = None) -> "Config":
@@ -377,6 +481,8 @@ class Config:
             retry_delay=cfg.getint("retry", "retry_delay", fallback=3),
             proxy=_parse_proxy(cfg.get("chrome", "proxy", fallback=None)),
             user_data_dir=cfg.get("chrome", "user_data_dir", fallback="/tmp/xmonitor-chrome"),
+            rss_enabled=cfg.getboolean("rss", "enabled", fallback=False),
+            rss_instances=[i.strip() for i in cfg.get("rss", "instances", fallback="").split(",") if i.strip()],
         )
 
 
@@ -970,6 +1076,23 @@ class FeishuNotifier:
         }
         return self._send_card(card)
 
+    def send_alert(self, title: str, detail: str) -> bool:
+        """橙色通用告警卡（非 cookie 类故障，如抓取链路全灭）。"""
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        log(f"[ALERT] {title}")
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "lark_md", "content": title},
+                "template": "orange",
+            },
+            "elements": [
+                {"tag": "div", "text": {"tag": "lark_md",
+                                         "content": f"时间：{now} (北京时间)\n\n{detail}"}},
+            ],
+        }
+        return self._send_card(card)
+
 
 # ── Monitor Orchestrator ────────────────────────────────────────────
 
@@ -989,6 +1112,7 @@ class Monitor:
         start_time = time.time()
         cookie_expired = False
         all_results: list[AccountResult] = []
+        account_statuses: list[FetchStatus] = []  # 告警判定：全 FAIL = 双通道死
 
         alpha_parents: Optional[dict] = None  # 懒构建的活跃 Alpha 父帖集合
 
@@ -998,6 +1122,8 @@ class Monitor:
             if account_result.status == FetchStatus.EXPIRED:
                 cookie_expired = True
                 break
+
+            account_statuses.append(account_result.status)
 
             if account_result.tweets:
                 # 先入卡片队列再推水位：后续回复阶段若 break（EXPIRED），
@@ -1013,7 +1139,7 @@ class Monitor:
 
             if alpha_parents:
                 try:
-                    rows, rstatus = await BrowserSession.fetch_replies(handle, self.config)
+                    rows, rstatus = await self._fetch_reply_rows(handle)
                 except Exception as e:
                     log(f"[FAIL][REPLIES] @{handle}: {e}")
                     rows, rstatus = [], FetchStatus.FAIL
@@ -1070,6 +1196,11 @@ class Monitor:
 
         if cookie_expired:
             self.notifier.send_expired()
+        elif account_statuses and all(s == FetchStatus.FAIL for s in account_statuses):
+            self.notifier.send_alert(
+                "⚠️ X 抓取链路失效",
+                "RSS 实例与浏览器会话均不可用，本轮未获取到任何时间线数据。\n"
+                "请检查代理/网络连通性，以及 X 登录态（cookies.json 是否需重导）。")
 
         if send_ok:
             self.cache.save()
@@ -1083,6 +1214,23 @@ class Monitor:
         log(f"Checking @{handle}...")
         account_start = time.time()
 
+        # RSS 优先（免浏览器）：命中即返回；RSS 数据成功但无新帖属正常，不回退
+        if getattr(self.config, "rss_enabled", False) and getattr(self.config, "rss_instances", []):
+            rows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy)
+            if rows is not None:
+                cached_id = self.cache.get(handle)
+                if cached_id:
+                    new_rows = [r for r in rows if int(r["id"]) > int(cached_id)]
+                else:
+                    new_rows = rows[: self.config.fetch_count]  # 首跑限窗，防历史刷屏
+                log(f"   [DEDUP] @{handle}: rss={len(rows)}, new={len(new_rows)}")
+                tweets = hydrate_tweets(new_rows, self.config.proxy) if new_rows else []
+                if tweets:
+                    _backup_tweets(handle, tweets)
+                return AccountResult(handle=handle, tweets=tweets)
+            log(f"[RSS] @{handle}: 实例全部失败，回退浏览器链路")
+
+        last_status = FetchStatus.OK
         for attempt in range(self.config.max_retries + 1):
             if attempt > 0:
                 log(f"   Retry {attempt}/{self.config.max_retries}...")
@@ -1091,7 +1239,10 @@ class Monitor:
                 result = await BrowserSession.fetch_tweets(handle, self.config)
             except Exception as e:
                 log(f"   ❌ Exception: {e}")
+                last_status = FetchStatus.FAIL
                 continue
+            if result.status == FetchStatus.FAIL:
+                last_status = FetchStatus.FAIL
 
             if result.expired:
                 log(f"❌ Cookie expired for @{handle}")
@@ -1110,7 +1261,19 @@ class Monitor:
             log(f"   Attempt {attempt+1}: got {len(result.tweets)} tweets")
 
         log(f"   Skipping @{handle} (elapsed: {time.time()-account_start:.1f}s)")
-        return AccountResult(handle=handle)
+        return AccountResult(handle=handle, status=last_status)
+
+    async def _fetch_reply_rows(self, handle: str) -> "tuple[list[dict], FetchStatus]":
+        """回复候选：RSS with_replies feed 优先，实例全死再走浏览器搜索页。"""
+        if getattr(self.config, "rss_enabled", False) and getattr(self.config, "rss_instances", []):
+            rrows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy,
+                                     with_replies=True)
+            if rrows is not None:
+                return [{"selfId": r["id"], "selfHandle": r["handle"] or handle,
+                         "selfLink": r["link"], "text": r["text"], "pubTime": r["pub_time"]}
+                        for r in rrows], FetchStatus.OK
+            log(f"[RSS] @{handle} 回复：实例不可用，回退浏览器")
+        return await BrowserSession.fetch_replies(handle, self.config)
 
 
 # ── Entry Point ─────────────────────────────────────────────────────
