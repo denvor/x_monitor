@@ -390,7 +390,8 @@ def fetch_rss_handle(handle: str, instances: list[str],
                      with_replies: bool = False) -> Optional[list[dict]]:
     """按实例顺序轮换抓取账号 feed。空 feed 与请求失败均视为该实例不可用。
 
-    返回候选行列表（新→旧）；两轮轮换后仍无数据返回 None（调用方决定回退浏览器路径）。
+    返回候选行列表（新→旧）；两轮轮换后仍无数据返回 None（调用方记账号 FAIL，
+    全 FAIL 轮触发失效告警）。
     """
     suffix = "/with_replies" if with_replies else ""
     for _round in range(2):  # 偶发 503（实例账号池限流）靠二轮重试兜（实盘 2026-12-06）
@@ -492,33 +493,33 @@ class Cache:
 # ── Logging ─────────────────────────────────────────────────────────
 
 def _setup_logger() -> logging.Logger:
+    """import 期仅控制台 Handler——测试进程 import 不得写生产 logs/（守护用例冻结）。"""
     logger = logging.getLogger("x-monitor")
     logger.setLevel(logging.DEBUG)
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(ch)
+    return logger
+
+
+def _attach_file_logging() -> None:
+    """入口专用：挂载按日文件 Handler；失败回退纯 stderr。"""
+    logger = logging.getLogger("x-monitor")
     _log_dir = os.path.join(_SCRIPT_DIR, "logs")
     os.makedirs(_log_dir, exist_ok=True)
-    _today = datetime.now().strftime("%Y%m%d")
-    _log_file = os.path.join(_log_dir, f"{_today}.log")
-    fmt_ts = logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-    fmt_flat = logging.Formatter("%(message)s")
+    _log_file = os.path.join(_log_dir, datetime.now().strftime("%Y%m%d") + ".log")
     try:
         fh = logging.FileHandler(_log_file, encoding="utf-8")
     except OSError:
         logger.warning("[WARN] Could not create log file %s, falling back to stderr", _log_file)
-        fh = None
-    ch = logging.StreamHandler()
-    ch.setLevel(logging.INFO)
-    ch.setFormatter(fmt_flat)
-    if fh is not None:
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(fmt_ts)
-        logger.addHandler(fh)
-    logger.addHandler(ch)
-    return logger
+        return
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(fh)
+
 
 log = _setup_logger().info
-
-
-# ── Browser Session ─────────────────────────────────────────────────
 
 
 def _backup_tweets(handle: str, tweets: list[Tweet]) -> None:
@@ -870,6 +871,7 @@ class Monitor:
 
 
 if __name__ == "__main__":
+    _attach_file_logging()
     try:
         config = Config.load()
         cache = Cache(os.path.join(_SCRIPT_DIR, "cache.json"))

@@ -938,3 +938,12 @@ class TestFetchRssTransientRetry:
     def test_still_dead_after_two_rounds_returns_none(self, monkeypatch):
         monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: None)
         assert fetch_rss_handle("binancezh", ["a.example", "b.example"], proxy=None) is None
+
+
+class TestNoLogFileOnImport:
+    def test_import_attaches_only_stream_handler(self):
+        """import 不挂文件 Handler——测试进程不得写生产 logs/（守护 14:05 日志核查被测试刷屏之痛）。"""
+        import logging as _lg
+        lg = _lg.getLogger("x-monitor")
+        assert lg.handlers, "import 后应仍有控制台输出"
+        assert not [h for h in lg.handlers if isinstance(h, _lg.FileHandler)]
