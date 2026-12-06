@@ -7,3 +7,4 @@ logs/
 .claude/
 CLAUDE.md
 .venv/
+cookies.json.bak*
