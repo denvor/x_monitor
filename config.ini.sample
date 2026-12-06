@@ -7,16 +7,10 @@ chat_id =
 handles = binancezh, binancewallet
 fetch_count = 3
 
-[retry]
-max_retries = 2
-retry_delay = 3
-
-[chrome]
-proxy = false
-# proxy = http://127.0.0.1:20171   # 取消注释并填入实际地址
-user_data_dir = /tmp/xmonitor-chrome
-
 [rss]
-; 第一优先数据源：Nitter RSS 实例（免登录），逗号分隔按序轮换，全败自动回退浏览器
-enabled = false
-instances = 
+; 唯一数据源：Nitter RSS 实例（免登录），逗号分隔按序轮换（双轮重试，全批发橙色告警卡）
+; 公共实例处于 X 法律绞杀期，随时可能消失：失效后在此追加/替换实例即可，无需改代码
+; 2026-12 实测可用：nitter.kareem.one
+instances = nitter.kareem.one
+; proxy = false
+proxy = http://127.0.0.1:20171

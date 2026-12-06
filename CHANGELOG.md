@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0] - 2026-12-06
+
+### Removed
+- **浏览器抓取栈整体退役**（nodriver / CDP cookie 注入 / Xvfb / Chrome profile / 搜索页回复抓取 / `cookies.json` 依赖 / `EXPIRED` 状态与过期告警卡 / `[chrome]`、`[retry]` 配置节）：v4.14 双通道运行同日实盘验证后，RSS 被确立为唯一数据源。动因：2026-Q4 起 X 对账号频繁弹窗验证并吊销会话（12-05 连续 12 轮静默全败），浏览器路径每次抓取都在消耗账号信用；RSS 通道零账号暴露，弹窗验证与监控彻底解耦。脚本 1134 → 891 行，运行时无第三方依赖（`requirements.txt` 仅剩 pytest 测试链）
+
+### Changed
+- **配置面**：`[rss]` 成为唯一网络段（`instances` + `proxy`，`proxy` 未配置时兼容读旧 `[chrome]` 段）；删除 `rss_enabled` 开关（RSS 即通道）
+- **失效语义**：账号级 `FAIL` = 全部 RSS 实例两轮轮换后无数据；全账号 FAIL → 橙色「抓取链路失效」告警卡（提示热换实例）；回复 feed 失败仅跳过本轮回复，不影响新帖链路
+- 单轮耗时 30-60s → 5-10s（实测 8.8s）；守护测试 `TestNoBrowserStack` 冻结该架构决定（源码零 nodriver/Xvfb/cookies.json 引用、相关符号不存在）
+
+### Tests
+- 98 个全绿：浏览器栈相关用例删除（JS 置顶守护等），Monitor 接线用例改为 RSS 行驱动，新增异常容错与部分失活不告警用例
+
 ## [4.14] - 2026-12-06
 
 ### Added

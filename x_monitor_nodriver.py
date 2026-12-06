@@ -3,8 +3,8 @@
 Monitor X accounts: @binancezh, @binancewallet.
 Notify via Feishu when new tweets are published.
 
-Uses nodriver to take over an already-logged-in Chrome browser
-(127.0.0.1:9222) instead of making HTTP requests.
+v5.0 起仅使用 Nitter RSS（免登录、零账号暴露）+ syndication 单推接口；
+浏览器抓取栈已整体退役（历史见 CHANGELOG）。
 """
 
 import asyncio
@@ -16,8 +16,6 @@ import logging
 import math
 import os
 import re
-import socket
-import subprocess
 import time
 import urllib.request
 from xml.etree import ElementTree as ET
@@ -26,9 +24,6 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Optional
 
-import nodriver as uc
-from nodriver.cdp import network
-from nodriver.cdp.network import CookieParam
 from urllib.request import Request, urlopen
 
 # ── Module Constants ────────────────────────────────────────────────
@@ -40,7 +35,6 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 class FetchStatus(Enum):
     OK = "ok"
-    EXPIRED = "expired"
     FAIL = "fail"
 
 
@@ -65,16 +59,6 @@ class Tweet:
             return beijing.strftime("%Y-%m-%d %H:%M")
         except Exception:
             return self.pub_time
-
-
-@dataclass
-class FetchResult:
-    tweets: list[Tweet] = field(default_factory=list)
-    status: FetchStatus = FetchStatus.OK
-
-    @property
-    def expired(self) -> bool:
-        return self.status == FetchStatus.EXPIRED
 
 
 @dataclass
@@ -457,11 +441,7 @@ class Config:
     feishu_chat_id: str
     handles: list[str]
     fetch_count: int
-    max_retries: int
-    retry_delay: int
     proxy: Optional[str] = None
-    user_data_dir: str = "/tmp/xmonitor-chrome"
-    rss_enabled: bool = False
     rss_instances: list[str] = field(default_factory=list)
 
     @classmethod
@@ -477,11 +457,8 @@ class Config:
             feishu_chat_id=cfg.get("feishu", "chat_id", fallback=""),
             handles=[h.strip() for h in cfg.get("monitor", "handles", fallback="binancezh, binancewallet").split(",") if h.strip()],
             fetch_count=cfg.getint("monitor", "fetch_count", fallback=3),
-            max_retries=cfg.getint("retry", "max_retries", fallback=2),
-            retry_delay=cfg.getint("retry", "retry_delay", fallback=3),
-            proxy=_parse_proxy(cfg.get("chrome", "proxy", fallback=None)),
-            user_data_dir=cfg.get("chrome", "user_data_dir", fallback="/tmp/xmonitor-chrome"),
-            rss_enabled=cfg.getboolean("rss", "enabled", fallback=False),
+            proxy=_parse_proxy(cfg.get("rss", "proxy",
+                                       fallback=cfg.get("chrome", "proxy", fallback=None))),
             rss_instances=[i.strip() for i in cfg.get("rss", "instances", fallback="").split(",") if i.strip()],
         )
 
@@ -542,333 +519,6 @@ log = _setup_logger().info
 
 
 # ── Browser Session ─────────────────────────────────────────────────
-
-
-def _load_cookies(path: str) -> list[CookieParam]:
-    """Load cookies from a Firefox-format cookies.json and convert to CDP CookieParam."""
-    try:
-        with open(path, "r") as f:
-            raw = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-
-    cookies: list[CookieParam] = []
-    for c in raw:
-        name = c.get("name", "").strip()
-        value = c.get("value", "").strip()
-        if not name or not value:
-            continue
-        cookies.append(CookieParam(name=name, value=value, domain=c.get("domain", "")))
-    return cookies
-
-
-def _check_port(host: str, port: int, timeout: float = 2.0) -> bool:
-    """Check if a TCP port is accepting connections."""
-    try:
-        socket.create_connection((host, port), timeout=timeout).close()
-        return True
-    except OSError:
-        return False
-
-
-def _launch_chrome() -> None:
-    """Prepare Xvfb virtual display for nodriver to use.
-
-    nodriver's uc.start() will auto-detect DISPLAY and use it.
-    """
-    display_num = ":99"
-    xvfb_cmd = f"Xvfb {display_num} -screen 0 1920x1080x24"
-    log(f"[CHROME] Starting Xvfb: {xvfb_cmd}")
-    subprocess.Popen(
-        xvfb_cmd.split(),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-    # Wait for Xvfb to be ready
-    for _ in range(20):
-        env = {**os.environ, "DISPLAY": display_num}
-        result = subprocess.run(
-            ["xdpyinfo", "-display", display_num],
-            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if result.returncode == 0:
-            break
-        time.sleep(0.5)
-
-    os.environ["DISPLAY"] = display_num
-    log(f"[CHROME] DISPLAY={display_num} set for nodriver")
-
-
-def _unwrap(res):
-    """nodriver evaluate 返回值解包（tuple[0] / .value 双形态，全文件唯一一份）。"""
-    if isinstance(res, tuple):
-        res = res[0]
-    if hasattr(res, "value"):
-        res = res.value
-    return res
-
-
-def _is_login_url(url) -> bool:
-    """登录墙判定统一口径（发帖抓取与回复抓取共用）。"""
-    return "login" in (url or "").lower()
-
-
-async def _evaluate_json(tab, js: str):
-    """evaluate JSON 字符串化表达式并解包反序列化；异常上抛由调用方定 FAIL 语义。"""
-    return json.loads(_unwrap(await tab.evaluate("JSON.stringify(" + js + ")",
-                                                 await_promise=True, return_by_value=True)))
-
-
-class BrowserSession:
-    """Manage nodriver browser connection and tweet extraction."""
-
-    _browser: Optional["uc.Browser"] = None
-
-    # Extract newest N tweets, skipping pinned tweets and deduplicating by link.
-    # 置顶标记实盘演进（2026-10-14）：X 移除了 UserPin/tweetWithIntentHeader，
-    # 「已置顶」改为 article 内 socialContext 文案；旧选择器保留作回退。
-    # 只认文案含置顶/Pinned 的 socialContext，不误伤转推语境行（如「XX 转推了」）。
-    TWEET_EXTRACT_JS = """(() => {
-        const articles = Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
-        const isPinned = (a) => {
-            if (a.querySelector('[data-testid="UserPin"]') ||
-                a.querySelector('[data-testid="tweetWithIntentHeader"]')) return true;
-            const sc = a.querySelector('[data-testid="socialContext"]');
-            return !!(sc && /置顶|Pinned/i.test(sc.textContent || ''));
-        };
-        const normal = articles.filter(a => !isPinned(a));
-        const seen = new Set();
-        return normal.slice(0, {count}).reduce((acc, article) => {
-            let link = '';
-            const allLinks = article.querySelectorAll('a[href]');
-            for (const a of allLinks) {
-                if (a.href && a.href.includes('/status/')) {
-                    link = a.href;
-                    break;
-                }
-            }
-            if (!link || seen.has(link)) return acc;
-            seen.add(link);
-            const textEl = article.querySelector('div[lang]');
-            const text = textEl ? textEl.textContent : '';
-            let pubTime = '';
-            const timeEl = article.querySelector('time');
-            if (timeEl) {
-                pubTime = timeEl.getAttribute('datetime') || timeEl.getAttribute('data-time') || '';
-            }
-            acc.push({ text: text.trim(), link, pubTime });
-            return acc;
-        }, []);
-    })()"""
-
-    # 搜索页提取器：只取「回复候选行」（自身链接/文本/时间）。
-    # 父帖 ID 由 syndication 接口逐候选补齐（见 fetch_tweet_meta）。
-    REPLY_EXTRACT_JS = """(() => {
-        const parse = (href) => {
-            const m = (href || '').match(/x\\.com\\/([^/]+)\\/status\\/(\\d+)/);
-            return m ? { handle: m[1], id: m[2] } : { handle: '', id: '' };
-        };
-        const arts = Array.from(document.querySelectorAll('article[data-testid="tweet"]')).slice(0, 20);
-        return arts.map(a => {
-            const timeEl = a.querySelector('time');
-            const selfA = timeEl ? timeEl.closest('a') : null;
-            const selfLink = selfA ? selfA.href.split('?')[0] : '';
-            const self = parse(selfLink);
-            const textEl = a.querySelector('div[lang]');
-            return {
-                selfLink, selfHandle: self.handle, selfId: self.id,
-                text: textEl ? textEl.textContent.trim() : '',
-                pubTime: timeEl ? (timeEl.getAttribute('datetime') || '') : ''
-            };
-        }).filter(r => r.selfId);
-    })()"""
-
-    @classmethod
-    async def _get_browser(cls, config: Config) -> "uc.Browser":
-        if cls._browser is None:
-            if not _check_port("127.0.0.1", 9222) or "DISPLAY" not in os.environ:
-                _launch_chrome()
-            browser_args = ["--disable-dev-shm-usage", "--no-sandbox"]
-            if config.proxy:
-                browser_args.append(f"--proxy-server={config.proxy}")
-            browser_args.append(f"--user-data-dir={config.user_data_dir}")
-            cls._browser = await uc.start(
-                sandbox=False,
-                port=9222,
-                browser_args=browser_args,
-            )
-        return cls._browser
-
-    @classmethod
-    async def _inject_cookies(cls, tab: "uc.Tab") -> None:
-        """Inject cookies from cookies.json into the browser via CDP."""
-        cookie_file = os.path.join(_SCRIPT_DIR, "cookies.json")
-        cookies = _load_cookies(cookie_file)
-        if not cookies:
-            log("[COOKIE] cookies.json not found or empty, skipping injection")
-            return
-        try:
-            gen = network.set_cookies(cookies=cookies)
-            await tab.send(gen)
-            current_url = tab.url or "(no url yet)"
-            log(f"[COOKIE] Injected {len(cookies)} cookies (current url: {current_url})")
-        except Exception as e:
-            log(f"[COOKIE] Failed to inject cookies: {e}")
-
-    @classmethod
-    async def fetch_tweets(cls, handle: str, config: Config) -> FetchResult:
-        browser = await cls._get_browser(config)
-
-        # Find existing tab or open new one
-        target = None
-        for tab in browser.tabs:
-            if tab and tab.url and f"x.com/{handle}" in tab.url:
-                target = tab
-                break
-
-        if target is None:
-            target = await browser.get(f"https://x.com/{handle}")
-            # Wait briefly for page context, then inject cookies
-            await asyncio.sleep(1)
-            await cls._inject_cookies(target)
-            # Re-navigate so cookies take effect
-            await target.get(f"https://x.com/{handle}")
-        else:
-            await target.get(f"https://x.com/{handle}")
-
-        # Wait for tweet articles
-        try:
-            await target.wait_for("article", timeout=20)
-        except Exception:
-            log(f"[WARN] wait_for article timed out for @{handle}, trying tweetText...")
-            try:
-                await target.wait_for("[data-testid='tweetText']", timeout=10)
-            except Exception:
-                log(f"[FAIL] Could not find tweet elements for @{handle}")
-                return FetchResult(status=FetchStatus.FAIL)
-
-        # Extract tweets via JS
-        js = cls.TWEET_EXTRACT_JS.replace("{count}", str(config.fetch_count))
-        try:
-            tweets_raw = await _evaluate_json(target, js)
-        except Exception as e:
-            log(f"[FAIL] evaluate/JSON parse failed for @{handle}: {e}")
-            return FetchResult(status=FetchStatus.FAIL)
-
-        if not tweets_raw:
-            if _is_login_url(target.url):
-                log(f"[EXPIRED] @{handle} redirected to login: {target.url}")
-                return FetchResult(status=FetchStatus.EXPIRED)
-            log(f"[FAIL] No tweets extracted for @{handle} (page may be empty)")
-            return FetchResult(status=FetchStatus.FAIL)
-
-        # Parse tweet data
-        tweets = []
-        for t in tweets_raw:
-            text = t.get("text", "").strip()
-            link = t.get("link", "").strip()
-            pub_time = t.get("pubTime", "").strip()
-            if not text or not link:
-                continue
-            id_match = re.search(r"/status/(\d+)", link)
-            if id_match:
-                tweets.append(Tweet(id=id_match.group(1), text=text, link=link, pub_time=pub_time))
-
-        if not tweets:
-            log(f"[FAIL] No valid tweets for @{handle}")
-            return FetchResult(status=FetchStatus.FAIL)
-
-        log(f"[TWEETS] @{handle}: {len(tweets)} tweets, IDs: {[t.id for t in tweets]}")
-        for i, t in enumerate(tweets):
-            log(f"  [{i+1}] ID={t.id} | {t.text[:80]}")
-
-        _backup_tweets(handle, tweets)
-
-        return FetchResult(tweets=tweets, status=FetchStatus.OK)
-
-    @classmethod
-    async def fetch_replies(cls, handle: str, config: Config) -> "tuple[list[dict], FetchStatus]":
-        """抓取账号回复候选：按（作者=handle × 对象=监控账号）逐对查询 from:{h} to:{t}。
-
-        数据源实测（2026-09-08）：with_replies tab / 父帖对话页 / filter:replies /
-        带括号 OR 的查询均有漏抓；简单式 from:A to:B 可靠（例子实测居首条）。
-        2 账号每轮 4 个搜索页。父帖 ID 由 syndication 逐候选补齐。
-        """
-        browser = await cls._get_browser(config)
-        all_rows: list[dict] = []
-        any_ok = False
-        for t in config.handles:
-            url = f"https://x.com/search?q=from%3A{handle}%20to%3A{t}&f=live"
-            rows, status = await cls._fetch_search_rows(browser, url, f"@{handle}->{t}")
-            if status == FetchStatus.EXPIRED:
-                return all_rows, FetchStatus.EXPIRED
-            if status == FetchStatus.OK:
-                any_ok = True
-            # 一条回复只有一个父帖作者，不同 to:{t} 式互斥，无需跨式去重；
-            # selfId 非空由 REPLY_EXTRACT_JS 末尾 filter 保证
-            all_rows.extend(rows)
-        log(f"[REPLIES] @{handle}: 候选合并 {len(all_rows)} 条（{len(config.handles)} 个查询式）")
-        return all_rows, (FetchStatus.OK if any_ok else FetchStatus.FAIL)
-
-    @classmethod
-    async def _fetch_search_rows(cls, browser, url: str, tag: str) -> "tuple[list[dict], FetchStatus]":
-        """搜索页提取，复用单个常驻 scratch tab。
-
-        要点（均实测）：X 搜索 SPA 同 tab 仅改 URL 可能不重新拉结果 → 用 window
-        标记验证文档真实整体替换，未替换判 FAIL（下轮重试）；tab.close() 会打断
-        CDP websocket（多次实测崩溃）→ 不关 tab，常驻一个无泄漏；滚动会打断
-        Live 列表 → 不滚动；登录墙页面同样无 article → 超时后按 URL 分流。
-        """
-        target = None
-        for tab in browser.tabs:
-            if tab and tab.url and "x.com/search" in tab.url:
-                target = tab
-                break
-        if target is None:
-            target = await browser.get(url)
-            await asyncio.sleep(1.5)
-        else:
-            try:
-                await target.evaluate("window.__xm_stale=1")
-            except Exception:
-                pass
-            await target.get(url)
-            replaced = False
-            for _ in range(16):
-                await asyncio.sleep(0.5)
-                try:
-                    v = _unwrap(await target.evaluate("window.__xm_stale||0"))
-                except Exception:
-                    continue
-                if not v:
-                    replaced = True
-                    break
-            if not replaced:
-                log(f"[FAIL][REPLIES] {tag}: 页面未整体刷新（SPA 拦截）")
-                return [], FetchStatus.FAIL
-        try:
-            await target.wait_for("article", timeout=12)
-        except Exception:
-            if _is_login_url(target.url):
-                log(f"[EXPIRED][REPLIES] {tag}: 搜索页重定向登录")
-                return [], FetchStatus.EXPIRED
-            log(f"[FAIL][REPLIES] {tag}: 无 article（零结果或渲染慢）")
-            return [], FetchStatus.FAIL
-        await asyncio.sleep(0.5)  # article 已出现，短暂等待渲染稳定
-        try:
-            rows = await _evaluate_json(target, cls.REPLY_EXTRACT_JS)
-        except Exception as e:
-            log(f"[FAIL][REPLIES] {tag}: evaluate/JSON 解析失败: {e}")
-            return [], FetchStatus.FAIL
-        if not rows and _is_login_url(target.url):
-            return [], FetchStatus.EXPIRED
-        log(f"[REPLIES] {tag}: 搜索页候选 {len(rows)} 条")
-        return rows, FetchStatus.OK
-
-
-# ── Tweet Backup ──────────────────────────────────────────────────────
 
 
 def _backup_tweets(handle: str, tweets: list[Tweet]) -> None:
@@ -1059,23 +709,6 @@ class FeishuNotifier:
             "body": {"elements": elements},
         }
 
-    def send_expired(self) -> bool:
-        """Send cookie expired notification as a card."""
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        log("[EXPIRED] X cookie expired")
-        card = {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"tag": "lark_md", "content": "⚠️ X Cookie 已过期"},
-                "template": "orange",
-            },
-            "elements": [
-                {"tag": "div", "text": {"tag": "lark_md",
-                                        "content": f"时间：{now} (北京时间)\n\nX 监控脚本检测到 cookie 已过期（页面重定向到登录页）。\n请在浏览器中刷新 X 页面重新登录。"}},
-            ],
-        }
-        return self._send_card(card)
-
     def send_alert(self, title: str, detail: str) -> bool:
         """橙色通用告警卡（非 cookie 类故障，如抓取链路全灭）。"""
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1107,10 +740,9 @@ class Monitor:
 
     async def run(self) -> None:
         log("=" * 50)
-        log(f"🚀 X Monitor 启动 (nodriver)")
+        log("🚀 X Monitor 启动 (RSS)")
 
         start_time = time.time()
-        cookie_expired = False
         all_results: list[AccountResult] = []
         account_statuses: list[FetchStatus] = []  # 告警判定：全 FAIL = 双通道死
 
@@ -1118,11 +750,6 @@ class Monitor:
 
         for handle in self.config.handles:
             account_result = await self._check_account(handle)
-
-            if account_result.status == FetchStatus.EXPIRED:
-                cookie_expired = True
-                break
-
             account_statuses.append(account_result.status)
 
             if account_result.tweets:
@@ -1143,9 +770,6 @@ class Monitor:
                 except Exception as e:
                     log(f"[FAIL][REPLIES] @{handle}: {e}")
                     rows, rstatus = [], FetchStatus.FAIL
-                if rstatus == FetchStatus.EXPIRED:
-                    cookie_expired = True
-                    break
                 if rows:
                     key = f"{handle}:replies"
                     wm_raw = self.cache.get(key)
@@ -1194,13 +818,11 @@ class Monitor:
         if all_results:
             send_ok = self.notifier.send_new_tweets(all_results)
 
-        if cookie_expired:
-            self.notifier.send_expired()
-        elif account_statuses and all(s == FetchStatus.FAIL for s in account_statuses):
+        if account_statuses and all(s == FetchStatus.FAIL for s in account_statuses):
             self.notifier.send_alert(
                 "⚠️ X 抓取链路失效",
-                "RSS 实例与浏览器会话均不可用，本轮未获取到任何时间线数据。\n"
-                "请检查代理/网络连通性，以及 X 登录态（cookies.json 是否需重导）。")
+                "全部 RSS 实例不可用，本轮未获取到任何时间线数据。\n"
+                "请检查代理连通性；若实例限流/下线，更新 config.ini [rss] instances 列表。")
 
         if send_ok:
             self.cache.save()
@@ -1212,68 +834,36 @@ class Monitor:
     async def _check_account(self, handle: str) -> AccountResult:
         log(f"\n{'='*50}")
         log(f"Checking @{handle}...")
-        account_start = time.time()
-
-        # RSS 优先（免浏览器）：命中即返回；RSS 数据成功但无新帖属正常，不回退
-        if getattr(self.config, "rss_enabled", False) and getattr(self.config, "rss_instances", []):
+        try:
             rows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy)
-            if rows is not None:
-                cached_id = self.cache.get(handle)
-                if cached_id:
-                    new_rows = [r for r in rows if int(r["id"]) > int(cached_id)]
-                else:
-                    new_rows = rows[: self.config.fetch_count]  # 首跑限窗，防历史刷屏
-                log(f"   [DEDUP] @{handle}: rss={len(rows)}, new={len(new_rows)}")
-                tweets = hydrate_tweets(new_rows, self.config.proxy) if new_rows else []
-                if tweets:
-                    _backup_tweets(handle, tweets)
-                return AccountResult(handle=handle, tweets=tweets)
-            log(f"[RSS] @{handle}: 实例全部失败，回退浏览器链路")
+        except Exception as e:
+            log(f"[RSS] @{handle}: 异常 {e}")
+            return AccountResult(handle=handle, status=FetchStatus.FAIL)
+        if rows is None:
+            log(f"[RSS] @{handle}: 实例全部不可用")
+            return AccountResult(handle=handle, status=FetchStatus.FAIL)
 
-        last_status = FetchStatus.OK
-        for attempt in range(self.config.max_retries + 1):
-            if attempt > 0:
-                log(f"   Retry {attempt}/{self.config.max_retries}...")
-                await asyncio.sleep(self.config.retry_delay)
-            try:
-                result = await BrowserSession.fetch_tweets(handle, self.config)
-            except Exception as e:
-                log(f"   ❌ Exception: {e}")
-                last_status = FetchStatus.FAIL
-                continue
-            if result.status == FetchStatus.FAIL:
-                last_status = FetchStatus.FAIL
-
-            if result.expired:
-                log(f"❌ Cookie expired for @{handle}")
-                return AccountResult(handle=handle, status=FetchStatus.EXPIRED)
-
-            # Deduplicate: keep only tweets newer than cached max ID
-            cached_id = self.cache.get(handle)
-            if cached_id:
-                cached_num = int(cached_id)
-                new_tweets = [t for t in result.tweets if t.id_numeric > cached_num]
-                log(f"   [DEDUP] @{handle}: cached_id={cached_num}, fetched={len(result.tweets)}, new={len(new_tweets)}")
-                result.tweets = new_tweets
-
-            if result.tweets:
-                return AccountResult(handle=handle, tweets=result.tweets)
-            log(f"   Attempt {attempt+1}: got {len(result.tweets)} tweets")
-
-        log(f"   Skipping @{handle} (elapsed: {time.time()-account_start:.1f}s)")
-        return AccountResult(handle=handle, status=last_status)
+        cached_id = self.cache.get(handle)
+        if cached_id:
+            new_rows = [r for r in rows if int(r["id"]) > int(cached_id)]
+        else:
+            new_rows = rows[: self.config.fetch_count]  # 首跑限窗，防历史刷屏
+        log(f"   [DEDUP] @{handle}: rss={len(rows)}, new={len(new_rows)}")
+        tweets = hydrate_tweets(new_rows, self.config.proxy) if new_rows else []
+        if tweets:
+            _backup_tweets(handle, tweets)
+        return AccountResult(handle=handle, tweets=tweets)
 
     async def _fetch_reply_rows(self, handle: str) -> "tuple[list[dict], FetchStatus]":
-        """回复候选：RSS with_replies feed 优先，实例全死再走浏览器搜索页。"""
-        if getattr(self.config, "rss_enabled", False) and getattr(self.config, "rss_instances", []):
-            rrows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy,
-                                     with_replies=True)
-            if rrows is not None:
-                return [{"selfId": r["id"], "selfHandle": r["handle"] or handle,
-                         "selfLink": r["link"], "text": r["text"], "pubTime": r["pub_time"]}
-                        for r in rrows], FetchStatus.OK
-            log(f"[RSS] @{handle} 回复：实例不可用，回退浏览器")
-        return await BrowserSession.fetch_replies(handle, self.config)
+        """回复候选：with_replies RSS feed（失败即本轮跳过，不拖垮新帖链路）。"""
+        rrows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy,
+                                 with_replies=True)
+        if rrows is None:
+            log(f"[RSS] @{handle} 回复：实例不可用，本轮跳过")
+            return [], FetchStatus.FAIL
+        return [{"selfId": r["id"], "selfHandle": r["handle"] or handle,
+                 "selfLink": r["link"], "text": r["text"], "pubTime": r["pub_time"]}
+                for r in rrows], FetchStatus.OK
 
 
 # ── Entry Point ─────────────────────────────────────────────────────

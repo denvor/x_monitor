@@ -1,4 +1,4 @@
-"""Tests for x_monitor_nodriver.py configuration and browser args."""
+"""Tests for x_monitor_nodriver.py (RSS-only data pipeline)."""
 
 import configparser
 import json
@@ -14,7 +14,6 @@ sys.path.insert(0, _SCRIPT_DIR)
 
 from x_monitor_nodriver import (
     _parse_proxy,
-    BrowserSession,
     Config,
     classify_alpha,
     AlphaCategory,
@@ -85,63 +84,36 @@ class TestParseProxy:
 # ── Config [chrome] section ─────────────────────────────────────────
 
 
-class TestConfigChromeSection:
+class TestConfigRssOnly:
+    """v5.0：浏览器栈移除后的配置面——[rss] 为唯一网络段，[chrome] proxy 兼容旧配置。"""
+
     def _write_ini(self, content: str) -> str:
-        """Write content to a temp ini file and return its path."""
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".ini", delete=False, encoding="utf-8")
         tmp.write(content)
         tmp.close()
         return tmp.name
 
-    def test_loads_proxy_and_user_data_dir(self):
-        """[chrome] section should populate proxy and user_data_dir."""
-        ini_path = self._write_ini(
-            "[chrome]\n"
-            "proxy = http://my-proxy:8888\n"
-            "user_data_dir = /tmp/custom-chrome\n"
-            "[feishu]\n"
-            "app_id = \napp_secret = \nchat_id = \n"
-            "[monitor]\n"
-            "handles = test\n"
-        )
+    def _load(self, content):
+        p = self._write_ini(content)
         try:
-            config = Config.load(ini_path)
-            assert config.proxy == "http://my-proxy:8888"
-            assert config.user_data_dir == "/tmp/custom-chrome"
+            return Config.load(p)
         finally:
-            os.unlink(ini_path)
+            os.unlink(p)
 
-    def test_proxy_false_disables_proxy(self):
-        """proxy = false should result in proxy=None."""
-        ini_path = self._write_ini(
-            "[chrome]\n"
-            "proxy = false\n"
-            "user_data_dir = /tmp/xmonitor-chrome\n"
-            "[feishu]\n"
-            "app_id = \napp_secret = \nchat_id = \n"
-            "[monitor]\n"
-            "handles = test\n"
-        )
-        try:
-            config = Config.load(ini_path)
-            assert config.proxy is None
-        finally:
-            os.unlink(ini_path)
+    def test_proxy_and_instances_from_rss_section(self):
+        cfg = self._load("[rss]\nproxy = http://my-proxy:8888\ninstances = a.example\n"
+                         "[feishu]\napp_id = \napp_secret = \nchat_id = \n[monitor]\nhandles = test\n")
+        assert cfg.proxy == "http://my-proxy:8888"
+        assert cfg.rss_instances == ["a.example"]
 
-    def test_missing_chrome_section_uses_defaults(self):
-        """No [chrome] section should use default values."""
-        ini_path = self._write_ini(
-            "[feishu]\n"
-            "app_id = \napp_secret = \nchat_id = \n"
-            "[monitor]\n"
-            "handles = test\n"
-        )
-        try:
-            config = Config.load(ini_path)
-            assert config.proxy is None
-            assert config.user_data_dir == "/tmp/xmonitor-chrome"
-        finally:
-            os.unlink(ini_path)
+    def test_chrome_proxy_as_legacy_fallback(self):
+        cfg = self._load("[chrome]\nproxy = http://legacy:7777\n"
+                         "[feishu]\napp_id = \n[monitor]\nhandles = test\n")
+        assert cfg.proxy == "http://legacy:7777"
+
+    def test_user_data_dir_gone(self):
+        cfg = self._load("[feishu]\napp_id = \n[monitor]\nhandles = test\n")
+        assert not hasattr(cfg, "user_data_dir")
 
 
 # ── classify_alpha ───────────────────────────────────────────────────
@@ -581,7 +553,7 @@ class TestCardWithReplies:
 
 import asyncio
 from types import SimpleNamespace
-from x_monitor_nodriver import Cache, FetchStatus, Monitor, BrowserSession, FetchResult
+from x_monitor_nodriver import Cache, FetchStatus, Monitor
 
 
 def _async(value):
@@ -592,18 +564,17 @@ def _async(value):
 
 class TestMonitorReplyWiring:
     def _run(self, tmp_path, monkeypatch, *, cache_data, reply_rows, meta_parent="100"):
-        config = SimpleNamespace(handles=["binancezh"], max_retries=0, retry_delay=0,
-                                 fetch_count=3, proxy=None)
+        config = SimpleNamespace(handles=["binancezh"], fetch_count=3, proxy=None,
+                                 rss_instances=["r.example"])
         cache = Cache(str(tmp_path / "cache.json"))
         cache._data = dict(cache_data)
         sent = []
         notifier = FeishuNotifier("id", "secret", "chat")
         notifier._post = lambda msg_type, content: sent.append(content) or True
 
-        monkeypatch.setattr(BrowserSession, "fetch_tweets",
-                            classmethod(_async(FetchResult(tweets=[], status=FetchStatus.OK))))
-        monkeypatch.setattr(BrowserSession, "fetch_replies",
-                            classmethod(_async((reply_rows, FetchStatus.OK))))
+        def fake_rss(handle, instances, proxy=None, with_replies=False):
+            return reply_rows if with_replies else []
+        monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda backup_dir, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda handle, items: None)
@@ -614,11 +585,11 @@ class TestMonitorReplyWiring:
         return cache, sent
 
     def _reply_row(self, sid="200"):
-        return {"selfLink": f"https://x.com/binancezh/status/{sid}", "selfHandle": "binancezh",
-                "selfId": sid, "text": "👉 补充链接", "pubTime": "2026-09-01T08:00:00.000Z"}
+        return {"id": sid, "handle": "binancezh", "text": "👉 补充链接",
+                "link": f"https://x.com/binancezh/status/{sid}",
+                "pub_time": "2026-09-01T08:00:00+00:00"}
 
     def test_first_run_pushes_matching_replies(self, tmp_path, monkeypatch):
-        # 无水位时不静默种子：父帖过滤已压制历史噪音，命中即推（设计变更，见 spec §5）
         cache, sent = self._run(tmp_path, monkeypatch, cache_data={}, reply_rows=[self._reply_row()])
         assert cache.get("binancezh:replies") == "200"
         assert len(sent) == 1
@@ -630,7 +601,6 @@ class TestMonitorReplyWiring:
         cache, sent = self._run(tmp_path, monkeypatch,
                                 cache_data={"binancezh:replies": "150"}, reply_rows=[self._reply_row("200")])
         assert len(sent) == 1
-        # _send_card 的 JSON 序列化会转义非 ASCII，先解析再断言
         card = json.loads(sent[0])
         contents = "\n".join(_md_contents(card))
         assert "Alpha 帖新回复" in contents
@@ -644,44 +614,37 @@ class TestMonitorReplyWiring:
 
     def test_cap_keeps_oldest_for_retry(self, tmp_path, monkeypatch):
         """命中超上限：推最新 5 条，水位停在已推首条之前——丢弃的最旧 2 条下轮重试（修复永久吞帖）。"""
-        rows = [self._reply_row(str(201 + i)) for i in range(7)]  # 201..207，parent=100
+        rows = [self._reply_row(str(201 + i)) for i in range(7)]
         cache, sent = self._run(tmp_path, monkeypatch,
                                 cache_data={"binancezh:replies": "150"}, reply_rows=rows)
         assert len(sent) == 1
         card = json.loads(sent[0])
         contents = "\n".join(_md_contents(card))
-        assert "status/207" in contents and "status/201" not in contents  # 推了最新 5 条(203-207)
-        # 水位 ≤ 202（203-1）：201、202 下轮仍会被选
+        assert "status/207" in contents and "status/201" not in contents
         assert int(cache.get("binancezh:replies")) <= 202
 
-    def test_reply_expired_after_tweets_still_sends_tweets(self, tmp_path, monkeypatch):
-        """回复阶段 EXPIRED break 时，本账号已抓新帖必须照常入卡发送（修复水位吞帖）。"""
-        # wallet 在前：先入账新帖，再到 zh 的回复阶段触发 EXPIRED break
-        config = SimpleNamespace(handles=["binancewallet", "binancezh"], max_retries=0,
-                                 retry_delay=0, fetch_count=3, proxy=None)
-        cache = Cache(str(tmp_path / "cache.json")); cache._data = {"binancezh:replies": "10"}
+    def test_reply_phase_exception_still_sends_tweets(self, tmp_path, monkeypatch):
+        """回复抓取阶段抛异常，本账号已抓新帖必须照常入卡发送（承袭 v4.11 水位吞帖修复语义）。"""
+        config = SimpleNamespace(handles=["binancezh"], fetch_count=3, proxy=None,
+                                 rss_instances=["r.example"])
+        cache = Cache(str(tmp_path / "cache.json")); cache._data = {}
         sent = []
         notifier = FeishuNotifier("id", "secret", "chat")
         notifier._post = lambda msg_type, content: sent.append((msg_type, content)) or True
 
-        async def fake_tweets(cls, handle, config):
-            if handle == "binancewallet":
-                return FetchResult(tweets=[Tweet(id="500", text="新帖", link=f"https://x.com/binancewallet/status/500", pub_time="")])
-            return FetchResult(tweets=[])
-        async def fake_replies(cls, handle, config):
-            return [], FetchStatus.EXPIRED
-        monkeypatch.setattr(BrowserSession, "fetch_tweets", classmethod(fake_tweets))
-        monkeypatch.setattr(BrowserSession, "fetch_replies", classmethod(fake_replies))
+        def fake_rss(handle, instances, proxy=None, with_replies=False):
+            if with_replies:
+                raise RuntimeError("实例炸了")
+            return [{"id": "500", "handle": "binancezh", "text": "新帖",
+                     "link": "https://x.com/binancezh/status/500", "pub_time": ""}]
+        monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
+        monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
         asyncio.run(Monitor(config, cache, notifier).run())
-        # wallet 的 tweet 卡片已发（interactive），且发了过期提醒
         assert any(m == "interactive" and "status/500" in c for m, c in sent)
-        assert any(m == "interactive" and "Cookie" in json.loads(c)["header"]["title"]["content"]
-                   for m, c in sent)
 
     def test_resolved_nonmatching_candidate_advances_watermark(self, tmp_path, monkeypatch):
-        # 候选已查过 meta 但不是 Alpha 父帖 → 不推送，但水位前移（避免下轮重复查询）
         cache, sent = self._run(tmp_path, monkeypatch,
                                 cache_data={"binancezh:replies": "150"},
                                 reply_rows=[self._reply_row("200")], meta_parent="999")
@@ -707,21 +670,6 @@ class TestResolvedWatermark:
         assert _resolved_watermark([], set(), 200) == 200
 
 
-class TestTweetExtractJsPinFilter:
-    """置顶过滤守护。2026-10-14 实盘：X 移除 UserPin/tweetWithIntentHeader，
-    「已置顶」改由 socialContext 承载，旧过滤整体失效致置顶帖抢占抓取窗口。"""
-
-    def test_skips_social_context_pin(self):
-        js = BrowserSession.TWEET_EXTRACT_JS
-        assert "socialContext" in js
-        assert "置顶" in js
-        assert "Pinned" in js
-
-    def test_keeps_legacy_pin_selectors(self):
-        # 保留旧标记检测作为回退（X 可能改回或双语环境差异）
-        js = BrowserSession.TWEET_EXTRACT_JS
-        assert "UserPin" in js
-        assert "tweetWithIntentHeader" in js
 
 
 # ── Nitter RSS 抓取（v4.14）──────────────────────────────────────────
@@ -832,39 +780,46 @@ class TestHydrateTweets:
 
 
 class TestConfigRss:
-    def test_defaults_disabled_without_section(self, tmp_path):
+    def test_defaults_without_section(self, tmp_path):
         p = tmp_path / "config.ini"
         p.write_text("[feishu]\napp_id = x\n", encoding="utf-8")
         cfg = Config.load(str(p))
-        assert cfg.rss_enabled is False and cfg.rss_instances == []
+        assert cfg.rss_instances == []
 
-    def test_parses_rss_section(self, tmp_path):
+    def test_parses_instances(self, tmp_path):
         p = tmp_path / "config.ini"
-        p.write_text("[feishu]\napp_id = x\n[rss]\nenabled = true\ninstances = a.example, b.example\n",
+        p.write_text("[feishu]\napp_id = x\n[rss]\ninstances = a.example, b.example\n",
                      encoding="utf-8")
         cfg = Config.load(str(p))
-        assert cfg.rss_enabled is True
         assert cfg.rss_instances == ["a.example", "b.example"]
+
+    def test_no_enabled_flag(self, tmp_path):
+        """v5.0：RSS 即唯一通道，无 enabled 开关。"""
+        import dataclasses
+        p = tmp_path / "config.ini"
+        p.write_text("[feishu]\napp_id = x\n", encoding="utf-8")
+        cfg = Config.load(str(p))
+        assert not hasattr(cfg, "rss_enabled")
 
 
 class TestMonitorRssWiring:
-    """RSS 优先 → 浏览器回退的接线，以及全链路失效告警。"""
+    """v5.0：RSS 是唯一数据源——健康空轮、部分失活、全灭告警、首跑限窗。"""
 
     def _cfg(self, **kw):
-        base = dict(handles=["binancezh"], max_retries=1, retry_delay=0,
-                    fetch_count=3, proxy=None, rss_enabled=True,
+        base = dict(handles=["binancezh"], fetch_count=3, proxy=None,
                     rss_instances=["nitter.kareem.one"])
         base.update(kw)
         return SimpleNamespace(**base)
 
-    def _mk(self, tmp_path, monkeypatch, cache_data, *, rows_by_kind=None,
-            browser_tweets=None, browser_status=None):
+    def _mk(self, tmp_path, monkeypatch, cache_data, *, rows_by_kind=None, rss_error=False):
         cache = Cache(str(tmp_path / "cache.json")); cache._data = dict(cache_data)
         sent = []
         notifier = FeishuNotifier("id", "secret", "chat")
         notifier._post = lambda mt, c: sent.append((mt, c)) or True
 
         def fake_rss(handle, instances, proxy=None, with_replies=False):
+            if rss_error:
+                raise RuntimeError("网络炸了")
             if rows_by_kind is None:
                 return None
             return rows_by_kind.get("replies" if with_replies else "timeline")
@@ -872,101 +827,101 @@ class TestMonitorRssWiring:
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
-
-        async def fake_fetch_tweets(cls, handle, config):
-            if browser_tweets is None and browser_status in (None, FetchStatus.OK):
-                return FetchResult(tweets=[], status=FetchStatus.OK)
-            return FetchResult(tweets=browser_tweets or [], status=browser_status or FetchStatus.OK)
-        monkeypatch.setattr(BrowserSession, "fetch_tweets", classmethod(fake_fetch_tweets))
-        async def fake_fetch_replies(cls, handle, config):
-            return [], FetchStatus.OK
-        monkeypatch.setattr(BrowserSession, "fetch_replies", classmethod(fake_fetch_replies))
         monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta",
                             lambda tid, proxy: {"in_reply_to_status_id_str": "100",
                                                 "in_reply_to_screen_name": "binancezh",
                                                 "text": "完整正文", "created_at": "2026-12-04T07:46:13.000Z"})
         return cache, sent, notifier
 
-    def _row(self, sid):
-        return {"id": str(sid), "handle": "binancezh", "text": f"帖子{sid}",
-                "link": f"https://x.com/binancezh/status/{sid}",
+    def _row(self, sid, handle="binancezh"):
+        return {"id": str(sid), "handle": handle, "text": f"帖子{sid}",
+                "link": f"https://x.com/{handle}/status/{sid}",
                 "pub_time": "2026-12-04T07:46:13+00:00"}
 
-    def _run(self, tmp_path, monkeypatch, **kw):
-        cfg = self._cfg(**kw.pop("cfg", {}))
-        cache, sent, notifier = self._mk(tmp_path, monkeypatch, **kw)
-        asyncio.run(Monitor(cfg, cache, notifier).run())
+    def _run(self, tmp_path, monkeypatch, *, cache_data, rows_by_kind=None, rss_error=False, cfg=None):
+        cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data,
+                                         rows_by_kind=rows_by_kind, rss_error=rss_error)
+        asyncio.run(Monitor(self._cfg(**(cfg or {})), cache, notifier).run())
         return cache, sent
 
-    def test_rss_success_skips_browser_entirely(self, tmp_path, monkeypatch):
-        # 时间线 RSS 命中（500 > 水位 400）→ 不得触碰浏览器路径
-        def boom(cls, handle, config):
-            raise AssertionError("浏览器路径不应被调用")
-        cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
-                                         rows_by_kind={"timeline": [self._row(500), self._row(300)]})
-        monkeypatch.setattr(BrowserSession, "fetch_tweets", classmethod(boom))
-        monkeypatch.setattr(BrowserSession, "fetch_replies", classmethod(boom))
-        asyncio.run(Monitor(self._cfg(), cache, notifier).run())
+    def test_new_tweet_pushed_and_watermark_moved(self, tmp_path, monkeypatch):
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
+                                rows_by_kind={"timeline": [self._row(500), self._row(300)]})
         card = json.loads(sent[0][1])
         contents = "\n".join(_md_contents(card))
         assert "status/500" in contents and "status/300" not in contents
         assert cache.get("binancezh") == "500"
 
     def test_rss_no_new_is_healthy_silence(self, tmp_path, monkeypatch):
-        def boom(cls, handle, config):
-            raise AssertionError("RSS 成功即数据通道健康，不得回退浏览器")
-        cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
-                                         rows_by_kind={"timeline": [self._row(400)]})
-        monkeypatch.setattr(BrowserSession, "fetch_tweets", classmethod(boom))
-        monkeypatch.setattr(BrowserSession, "fetch_replies", classmethod(boom))
-        asyncio.run(Monitor(self._cfg(), cache, notifier).run())
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
+                                rows_by_kind={"timeline": [self._row(400)]})
         assert sent == [] and cache.get("binancezh") == "400"
 
-    def test_rss_dead_falls_back_to_browser(self, tmp_path, monkeypatch):
-        tw = Tweet(id="600", text="浏览器新帖", link="https://x.com/binancezh/status/600",
-                   pub_time="2026-12-04T09:00:00+00:00")
+    def test_all_dead_sends_orange_alert(self, tmp_path, monkeypatch):
         cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
-                                rows_by_kind=None, browser_tweets=[tw])
+                                rows_by_kind=None)
+        assert len(sent) == 1
+        card = json.loads(sent[0][1])
+        assert card["header"]["template"] == "orange"
+        assert "链路" in card["header"]["title"]["content"]
+        assert cache.get("binancezh") == "400"
+
+    def test_partial_dead_does_not_alert(self, tmp_path, monkeypatch):
+        """一账号实例死、另一账号健康（即使无新帖）→ 属部分失活，不触发全灭告警。"""
+        def fake_rss(handle, instances, proxy=None, with_replies=False):
+            if handle == "binancezh":
+                return None
+            return [] if with_replies else [self._row(400, "w")]
+        cache = Cache(str(tmp_path / "cache.json"))
+        cache._data = {"binancezh": "400", "w": "400"}
+        sent = []
+        notifier = FeishuNotifier("id", "secret", "chat")
+        notifier._post = lambda mt, c: sent.append((mt, c)) or True
+        monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
+        monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents", lambda d, now: {})
+        asyncio.run(Monitor(self._cfg(handles=["binancezh", "w"]), cache, notifier).run())
+        assert sent == []
+
+    def test_fetch_exception_treated_as_dead(self, tmp_path, monkeypatch):
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"}, rss_error=True)
+        assert sent and json.loads(sent[0][1])["header"]["template"] == "orange"
+
+    def test_first_run_rss_limits_to_fetch_count(self, tmp_path, monkeypatch):
+        rows = [self._row(3), self._row(2), self._row(1), self._row(0)]
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={},
+                                rows_by_kind={"timeline": rows})
+        assert cache.get("binancezh") == "3"
         contents = "\n".join(_md_contents(json.loads(sent[0][1])))
-        assert "浏览器新帖" in contents and cache.get("binancezh") == "600"
+        assert "status/1" in contents and "status/0" not in contents
 
     def test_reply_rows_flow_from_rss_with_replies(self, tmp_path, monkeypatch):
-        # 时间线全部低于水位（无新帖），with_replies 命中 Alpha 父帖 → 回复照常推送
-        cache, sent = self._run(
-            tmp_path, monkeypatch, cache_data={"binancezh": "400", "binancezh:replies": "150"},
-            rows_by_kind={"timeline": [self._row(400)], "replies": [self._row(200)]})
+        cache, sent = self._run(tmp_path, monkeypatch,
+                                cache_data={"binancezh": "400", "binancezh:replies": "150"},
+                                rows_by_kind={"timeline": [self._row(400)], "replies": [self._row(200)]})
         assert len(sent) == 1
         card = json.loads(sent[0][1])
         contents = "\n".join(_md_contents(card))
         assert "Alpha 帖新回复" in contents and "status/200" in contents
         assert cache.get("binancezh:replies") == "200"
 
-    def test_both_channels_dead_sends_orange_alert(self, tmp_path, monkeypatch):
-        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
-                                rows_by_kind=None,
-                                browser_status=FetchStatus.FAIL)
-        assert len(sent) == 1
-        card = json.loads(sent[0][1])
-        assert card["header"]["template"] == "orange"
-        assert "链路" in card["header"]["title"]["content"]
-        assert cache.get("binancezh") == "400"  # 无新帖水位不动
 
-    def test_browser_ok_empty_no_alert(self, tmp_path, monkeypatch):
-        # RSS 死 + 浏览器活但 0 帖（OK 态）→ 属正常静默，不告警
-        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
-                                rows_by_kind=None, browser_status=FetchStatus.OK)
-        assert sent == []
+class TestNoBrowserStack:
+    """守护 v5.0 架构决定：浏览器栈整体退役，源码不得复活 nodriver/cookie/登录态概念。"""
 
-    def test_first_run_rss_limits_to_fetch_count(self, tmp_path, monkeypatch):
-        rows = [self._row(3), self._row(2), self._row(1), self._row(0)]
-        cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data={},
-                                         rows_by_kind={"timeline": rows})
-        asyncio.run(Monitor(self._cfg(), cache, notifier).run())
-        assert cache.get("binancezh") == "3"
-        card = json.loads(sent[0][1])
-        contents = "\n".join(_md_contents(card))
-        assert "status/1" in contents and "status/0" not in contents  # 首跑限 fetch_count=3
+    def test_module_symbols_absent(self):
+        import x_monitor_nodriver as m
+        for sym in ("BrowserSession", "FetchResult", "_launch_chrome", "_check_port",
+                    "_load_cookies", "_is_login_url", "_evaluate_json", "_unwrap"):
+            assert not hasattr(m, sym), sym
+        assert not hasattr(FetchStatus, "EXPIRED")
+        assert not hasattr(Config.load.__self__ if False else Config, "user_data_dir") or \
+            "user_data_dir" not in {f.name for f in Config.__dataclass_fields__.values()}
 
+    def test_source_has_no_nodriver_refs(self):
+        src = open(os.path.join(_SCRIPT_DIR, "x_monitor_nodriver.py"), encoding="utf-8").read()
+        assert "nodriver" not in src
+        assert "Xvfb" not in src
+        assert "cookies.json" not in src
 
 class TestFetchRssTransientRetry:
     def test_second_round_recovers_transient_failure(self, monkeypatch):
