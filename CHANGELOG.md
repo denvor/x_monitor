@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **积分兑换规则收紧**（防 ALPHA 误标）：`redeem`/`redemption` 须伴随 `alpha`/`积分` 上下文才判「积分兑换」，照抄「盲盒」档既有防蹭词模式。误报锚点：2026-12-07 20:05 ONE PIECE 收藏卡帖 "physical redemption"（2129873586303459613）、2026-07-16 DeFi Skills 帖 "redeem rewards"（2077715863134998910）——均非 Alpha 生态却把整卡染红。历史备份全量回归：2 条真·Alpha Points 兑换公告保留，2 条误报排除，其余类别零波及；新增 3 个守护用例（误报文案 / Alpha Points / 积分 上下文）
 - **RSS 轮询退避**：两轮轮换间加 3s 等待（实盘 12-06 16:05 / 12-07 15:05 命中 429 时背靠背立即重试无意义）；失败路径测试同步 patch sleep 保持套件秒级
 - **实例全灭告警升级**：卡片正文附换实例操作指引（本轮已试实例清单 + status.d420.de 社区状态页 / twiiit 跳转 + config.ini `[rss] instances` 热换说明）；新增 12h 去重窗口（`_alert_ts` 落 cache.json，持续故障从每 30 分钟轰炸降为首报 + 每 12h 提醒，抑制期间日志留痕）。实例池更新双主力 nitter.netbub.com（d420 追踪器新发现，2026-12-07 实测与 kareem 数据同新）+ nitter.kareem.one 互为备份；catsarch/mie.foundation 对本代理出口限流列为冷却候选。实测 16:05 轮验证轮换兜底：netbub 对 wallet 回复 404 → kareem 自动接住
 - 新增 5 个守护用例（退避 2 个：指引内容 / 窗口内抑制 / 过窗复报）

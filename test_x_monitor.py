@@ -195,6 +195,20 @@ class TestClassifyAlpha:
     def test_points_redemption(self):
         assert classify_alpha("The first Binance Alpha Points Redemption Event is now live!") is AlphaCategory.POINTS_REDEMPTION
 
+    def test_redeem_without_alpha_context_not_points_redemption(self):
+        # 误报回归：ONE PIECE 收藏卡"physical redemption"（2129873586303459613，2026-12-07 被误标）
+        text = ("The Grand Line has docked at Binance Wallet. ONE PIECE is here — the "
+                "NAVIGATOR PACK by @renaissxyz is now accessible on Gacha. Real collectible "
+                "cards, physical redemption via @renaissxyz integration. Plus: zero gas fees.")
+        assert classify_alpha(text) is None
+
+    def test_redeem_with_alpha_context_still_matches(self):
+        # 真·积分兑换帖必须仍然命中（历史锚点 2077341355471438054）
+        assert classify_alpha("Discover a new way to redeem your Alpha Points!") is AlphaCategory.POINTS_REDEMPTION
+
+    def test_redeem_with_jifen_context_matches(self):
+        assert classify_alpha("使用积分兑换奖励，现已开启 redeem 通道") is AlphaCategory.POINTS_REDEMPTION
+
     def test_marker_is_prominent(self):
         """ALPHA 横幅须为大字号(标题) + 着色 + 含 ALPHA 字样。"""
         assert "ALPHA" in ALPHA_BANNER

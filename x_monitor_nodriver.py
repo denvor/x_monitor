@@ -117,7 +117,9 @@ def classify_alpha(text: str) -> Optional[AlphaCategory]:
     # 「盲盒」须伴随 alpha 上下文，防活动文案蹭词误报（如 referral 礼品的"惊喜盲盒"）
     if "alpha box" in txt or ("盲盒" in txt and "alpha" in txt):
         return AlphaCategory.ALPHA_BOX
-    if "redemption" in txt or "redeem" in txt:
+    # 「redeem」须伴随 Alpha/积分 上下文，防泛活动文案蹭词误报
+    # （误报锚点：2026-12-07 ONE PIECE 收藏卡 "physical redemption"、2026-07-16 DeFi Skills "redeem rewards"）
+    if ("redemption" in txt or "redeem" in txt) and ("alpha" in txt or "积分" in txt):
         return AlphaCategory.POINTS_REDEMPTION
     if "airdrop rewards are here" in txt or "wave of" in txt:
         return AlphaCategory.AIRDROP_WAVE
