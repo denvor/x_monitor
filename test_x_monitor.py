@@ -968,3 +968,45 @@ class TestFetchRssBackoff:
         monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: RSS_FIXTURE)
         assert fetch_rss_handle("binancezh", ["a.example"], proxy=None) is not None
         assert sleeps == []
+
+
+class TestAlertGuidanceAndDedup:
+    """v5.1：全灭告警须给换实例操作指引，且 12h 内不重复轰炸。"""
+
+    _W = 12 * 3600 + 1
+
+    def _dead_run(self, tmp_path, monkeypatch, alert_ts=None):
+        config = SimpleNamespace(handles=["binancezh"], fetch_count=3, proxy=None,
+                                 rss_instances=["nitter.netbub.com", "nitter.kareem.one"])
+        cache = Cache(str(tmp_path / "cache.json"))
+        cache._data = {"binancezh": "400"}
+        if alert_ts:
+            cache._data["_alert_ts"] = str(alert_ts)
+        sent = []
+        notifier = FeishuNotifier("id", "secret", "chat")
+        notifier._post = lambda mt, c: sent.append((mt, c)) or True
+        monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle",
+                            lambda h, i, proxy=None, with_replies=False: None)
+        monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents", lambda d, now: {})
+        asyncio.run(Monitor(config, cache, notifier).run())
+        return cache, sent
+
+    def test_alert_body_gives_swap_instructions(self, tmp_path, monkeypatch):
+        import time as _t
+        cache, sent = self._dead_run(tmp_path, monkeypatch)
+        body = "\n".join(_md_contents(json.loads(sent[0][1])))
+        assert "instances" in body                       # 改哪里
+        assert "status.d420.de" in body                  # 去哪找新实例
+        assert "nitter.netbub.com" in body               # 本轮试过哪些
+        assert cache.get("_alert_ts") and int(float(cache.get("_alert_ts"))) > _t.time() - 60
+
+    def test_second_alert_suppressed_within_window(self, tmp_path, monkeypatch):
+        import time as _t
+        cache, sent = self._dead_run(tmp_path, monkeypatch, alert_ts=_t.time() - 3600)
+        assert sent == []
+
+    def test_alert_refires_after_window(self, tmp_path, monkeypatch):
+        import time as _t
+        cache, sent = self._dead_run(tmp_path, monkeypatch, alert_ts=_t.time() - self._W)
+        assert len(sent) == 1
+        assert int(float(cache.get("_alert_ts"))) > _t.time() - 60

@@ -131,6 +131,7 @@ def classify_alpha(text: str) -> Optional[AlphaCategory]:
 # ── Alpha 楼内回复监控：父帖集合 ─────────────────────────────────────
 
 ALPHA_REPLY_WINDOW_DAYS = 7   # 只监控 7 天内 Alpha 推文下的回复
+ALERT_SUPPRESS_SECONDS = 12 * 3600  # 链路失效告警去重窗口（持续故障=首日一告、12h 一提醒）
 MAX_REPLIES_PER_PUSH = 5      # 单账号单轮回复推送上限（防刷屏）
 PARENT_QUOTE_MAX_CHARS = 140  # 回复条目下引用的原帖正文截断长度（全文走原帖链接）
 PANEL_SUMMARY_CHARS = 30      # 折叠面板标题的推文摘要截断长度
@@ -822,10 +823,26 @@ class Monitor:
             send_ok = self.notifier.send_new_tweets(all_results)
 
         if account_statuses and all(s == FetchStatus.FAIL for s in account_statuses):
-            self.notifier.send_alert(
-                "⚠️ X 抓取链路失效",
-                "全部 RSS 实例不可用，本轮未获取到任何时间线数据。\n"
-                "请检查代理连通性；若实例限流/下线，更新 config.ini [rss] instances 列表。")
+            now_ts = time.time()
+            raw_last = self.cache.get("_alert_ts")
+            try:
+                last_ts = float(raw_last) if raw_last else None
+            except (TypeError, ValueError):
+                last_ts = None
+            if last_ts and now_ts - last_ts < ALERT_SUPPRESS_SECONDS:
+                log(f"[ALERT] 距上次告警 {(now_ts - last_ts) / 3600:.1f}h"
+                    f"（<{ALERT_SUPPRESS_SECONDS // 3600}h 窗口），本次抑制")
+            else:
+                detail = (
+                    "全部 RSS 实例两轮轮换后均失败，本轮未获取到任何时间线数据。\n"
+                    f"已试实例：{', '.join(self.config.rss_instances) or '(未配置)'}\n\n"
+                    "处理指引：\n"
+                    "1. 确认代理连通（经代理 curl https://{实例}/binancezh/rss 是否出条目）\n"
+                    "2. 找新实例：https://status.d420.de 社区状态页，或 https://twiiit.com 自动跳转\n"
+                    "3. 更新 config.ini `[rss] instances`（逗号分隔轮换）——下一轮即生效，无需重启")
+                if self.notifier.send_alert("⚠️ X 抓取链路失效（RSS 实例全灭）", detail):
+                    self.cache.update("_alert_ts", str(now_ts))
+                    self.cache.save()
 
         if send_ok:
             self.cache.save()
