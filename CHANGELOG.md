@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- RSS 轮询退避：两轮轮换间加 3s 等待（实盘 12-06 16:05 / 12-07 15:05 命中 429 时背靠背立即重试无意义）；失败路径测试同步 patch sleep 保持套件秒级
+
 ## [5.0] - 2026-12-06
 
 ### Removed

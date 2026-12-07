@@ -742,10 +742,12 @@ class TestFetchRssHandle:
         assert rows is not None and len(rows) == 2
 
     def test_all_instances_fail_returns_none(self, monkeypatch):
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: None)
         monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: None)
         assert fetch_rss_handle("binancezh", ["a.example", "b.example"], proxy=None) is None
 
     def test_empty_feed_treated_as_instance_failure(self, monkeypatch):
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: None)
         monkeypatch.setattr("x_monitor_nodriver._rss_get",
                             lambda url, proxy, timeout=15: "<rss><channel></channel></rss>")
         assert fetch_rss_handle("binancezh", ["a.example"], proxy=None) is None
@@ -926,6 +928,7 @@ class TestNoBrowserStack:
 class TestFetchRssTransientRetry:
     def test_second_round_recovers_transient_failure(self, monkeypatch):
         """实例偶发 503（账号池限流）：单轮全败后应再扫一轮，而非立即放弃。"""
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: None)
         calls = {"n": 0}
         def fake_get(url, proxy, timeout=15):
             calls["n"] += 1
@@ -936,6 +939,7 @@ class TestFetchRssTransientRetry:
         assert calls["n"] == 2
 
     def test_still_dead_after_two_rounds_returns_none(self, monkeypatch):
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: None)
         monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: None)
         assert fetch_rss_handle("binancezh", ["a.example", "b.example"], proxy=None) is None
 
@@ -947,3 +951,20 @@ class TestNoLogFileOnImport:
         lg = _lg.getLogger("x-monitor")
         assert lg.handlers, "import 后应仍有控制台输出"
         assert not [h for h in lg.handlers if isinstance(h, _lg.FileHandler)]
+
+
+class TestFetchRssBackoff:
+    def test_sleeps_between_rounds(self, monkeypatch):
+        """429 限流场景：两轮轮换间须退避等待（实盘 12-06/12-07 背靠背重试无效）。"""
+        sleeps = []
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: None)
+        fetch_rss_handle("binancezh", ["a.example"], proxy=None)
+        assert len(sleeps) == 1 and sleeps[0] >= 2
+
+    def test_no_sleep_when_first_round_succeeds(self, monkeypatch):
+        sleeps = []
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: sleeps.append(s))
+        monkeypatch.setattr("x_monitor_nodriver._rss_get", lambda url, proxy, timeout=15: RSS_FIXTURE)
+        assert fetch_rss_handle("binancezh", ["a.example"], proxy=None) is not None
+        assert sleeps == []

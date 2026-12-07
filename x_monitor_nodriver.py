@@ -394,7 +394,9 @@ def fetch_rss_handle(handle: str, instances: list[str],
     全 FAIL 轮触发失效告警）。
     """
     suffix = "/with_replies" if with_replies else ""
-    for _round in range(2):  # 偶发 503（实例账号池限流）靠二轮重试兜（实盘 2026-12-06）
+    for rnd in range(2):  # 偶发 503/429（实例账号池限流）靠二轮重试兜（实盘 2026-12-06）
+        if rnd:
+            time.sleep(3)  # 429 背靠背立即重试无效（实盘 12-06 16:05、12-07 15:05）
         for inst in instances:
             xml_text = _rss_get(f"https://{inst}/{handle}{suffix}/rss", proxy)
             if not xml_text:
