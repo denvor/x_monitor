@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **alpha 上下文词改词边界匹配**（12-07 收紧的第二层防线）：「积分兑换」「盲盒」两档的 alpha 上下文由裸子串 `"alpha" in txt` 改为独立成词匹配（`(?<![a-z0-9])alpha(?![a-z0-9])`，边界用 ASCII 字符类以免误伤「Alpha积分」无空格写法）；「积分」单独作上下文词废除。动因：RWAlpha 项目（RWA 理财活动，@RWAlphaHQ）名称子串含 "alpha"，12-10 16:05 其免责声明回复帖（2130915799665623049 "…Redemptions are"）冒充上下文再次误标，且混入活跃 Alpha 父帖集。全量备份回归：仅该 1 条被剔除（父帖集 11→10），其余 109 条推文分类逐一比对不变；+3 负向用例（RWAlpha 句柄/积分/盲盒三向冒充）+1 正向边界用例
 - **积分兑换规则收紧**（防 ALPHA 误标）：`redeem`/`redemption` 须伴随 `alpha`/`积分` 上下文才判「积分兑换」，照抄「盲盒」档既有防蹭词模式。误报锚点：2026-12-07 20:05 ONE PIECE 收藏卡帖 "physical redemption"（2129873586303459613）、2026-07-16 DeFi Skills 帖 "redeem rewards"（2077715863134998910）——均非 Alpha 生态却把整卡染红。历史备份全量回归：2 条真·Alpha Points 兑换公告保留，2 条误报排除，其余类别零波及；新增 3 个守护用例（误报文案 / Alpha Points / 积分 上下文）
 - **RSS 轮询退避**：两轮轮换间加 3s 等待（实盘 12-06 16:05 / 12-07 15:05 命中 429 时背靠背立即重试无意义）；失败路径测试同步 patch sleep 保持套件秒级
 - **实例全灭告警升级**：卡片正文附换实例操作指引（本轮已试实例清单 + status.d420.de 社区状态页 / twiiit 跳转 + config.ini `[rss] instances` 热换说明）；新增 12h 去重窗口（`_alert_ts` 落 cache.json，持续故障从每 30 分钟轰炸降为首报 + 每 12h 提醒，抑制期间日志留痕）。实例池更新双主力 nitter.netbub.com（d420 追踪器新发现，2026-12-07 实测与 kareem 数据同新）+ nitter.kareem.one 互为备份；catsarch/mie.foundation 对本代理出口限流列为冷却候选。实测 16:05 轮验证轮换兜底：netbub 对 wallet 回复 404 → kareem 自动接住

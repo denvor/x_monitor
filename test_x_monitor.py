@@ -206,8 +206,27 @@ class TestClassifyAlpha:
         # 真·积分兑换帖必须仍然命中（历史锚点 2077341355471438054）
         assert classify_alpha("Discover a new way to redeem your Alpha Points!") is AlphaCategory.POINTS_REDEMPTION
 
-    def test_redeem_with_jifen_context_matches(self):
-        assert classify_alpha("使用积分兑换奖励，现已开启 redeem 通道") is AlphaCategory.POINTS_REDEMPTION
+    def test_redeem_bare_jifen_without_alpha_word_not_matched(self):
+        # 「积分」单独作上下文词不够：RWAlpha 等项目也发「积分」活动（2130914338823414164）
+        assert classify_alpha("RWAlpha 积分现已开启 redemption 通道") is None
+
+    def test_rwalpha_handle_disclaimer_not_alpha(self):
+        # 12-10 16:05 误报锚点（2130915799665623049）：RWAlpha 项目帖下的免责声明回复，
+        # "Redemptions" 命中兑换规则，而 "alpha" 被 @RWAlphaHQ 句柄子串冒充
+        txt = ("@RWAlphaHQ DISCLAIMER: The value of your investment may go down or up and you "
+               "may not get back the amount invested. RWA products are provided by third parties "
+               "and carry market, credit, liquidity, smart contract and counterparty risks. "
+               "APY is indicative and not guaranteed. Redemptions are")
+        assert classify_alpha(txt) is None
+
+    def test_rwalpha_mystery_box_word_not_alpha(self):
+        # 盲盒档同源缺陷：项目名 RWAlpha 不得冒充 alpha 上下文
+        assert classify_alpha("RWAlpha 商城上线，参与即可抽惊喜盲盒") is None
+
+    def test_alpha_word_boundary_variants_match(self):
+        # 真 Alpha 帖的正向锚点：Alpha 独立成词（后接空格或中文均可，不受词边界误伤）
+        assert classify_alpha("Time to redeem your Alpha points!") is AlphaCategory.POINTS_REDEMPTION
+        assert classify_alpha("币安 Alpha积分已开放 redeem") is AlphaCategory.POINTS_REDEMPTION
 
     def test_marker_is_prominent(self):
         """ALPHA 横幅须为大字号(标题) + 着色 + 含 ALPHA 字样。"""

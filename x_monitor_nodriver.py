@@ -98,6 +98,16 @@ class AlphaCategory(Enum):
     TGE = "TGE 活动"
 
 
+def _has_alpha(txt: str) -> bool:
+    """判断（已小写）正文中是否存在独立成词的 "alpha"。
+
+    裸子串匹配会被项目名冒充：RWAlpha/@RWAlphaHQ 含 "alpha" 子串
+    （12-10 误报锚点：2130915799665623049 免责声明回复帖）。
+    边界用 ASCII 字符类而非 \\b——后者按 Unicode 词义会误伤「Alpha积分」这类无空格中接写法。
+    """
+    return re.search(r"(?<![a-z0-9])alpha(?![a-z0-9])", txt) is not None
+
+
 def classify_alpha(text: str) -> Optional[AlphaCategory]:
     """将推文正文分类为币安 Alpha 激励类型。
 
@@ -114,12 +124,14 @@ def classify_alpha(text: str) -> Optional[AlphaCategory]:
         return AlphaCategory.TGE
     if "booster" in txt:
         return AlphaCategory.BOOSTER
-    # 「盲盒」须伴随 alpha 上下文，防活动文案蹭词误报（如 referral 礼品的"惊喜盲盒"）
-    if "alpha box" in txt or ("盲盒" in txt and "alpha" in txt):
+    # 「盲盒」须伴随独立成词的 alpha 上下文，防活动文案蹭词误报
+    # （如 referral 礼品的"惊喜盲盒"；RWAlpha 项目名不算，见 _has_alpha）
+    if _has_alpha(txt) and ("alpha box" in txt or "盲盒" in txt):
         return AlphaCategory.ALPHA_BOX
-    # 「redeem」须伴随 Alpha/积分 上下文，防泛活动文案蹭词误报
-    # （误报锚点：2026-12-07 ONE PIECE 收藏卡 "physical redemption"、2026-07-16 DeFi Skills "redeem rewards"）
-    if ("redemption" in txt or "redeem" in txt) and ("alpha" in txt or "积分" in txt):
+    # 「redeem」须伴随独立成词的 alpha 上下文，防泛活动文案蹭词误报
+    # （误报锚点：2026-12-07 ONE PIECE "physical redemption"、2026-07-16 DeFi Skills "redeem rewards"、
+    #  2026-12-10 RWAlpha 项目帖 "积分"/"@RWAlphaHQ" 冒充上下文）
+    if ("redemption" in txt or "redeem" in txt) and _has_alpha(txt):
         return AlphaCategory.POINTS_REDEMPTION
     if "airdrop rewards are here" in txt or "wave of" in txt:
         return AlphaCategory.AIRDROP_WAVE
