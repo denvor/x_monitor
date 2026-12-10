@@ -189,8 +189,34 @@ class TestClassifyAlpha:
     def test_airdrop_wave(self):
         assert classify_alpha("Binance Alpha's third wave of ChainOpera AI (COAI) airdrop rewards are here!") is AlphaCategory.AIRDROP_WAVE
 
-    def test_booster(self):
-        assert classify_alpha("The Phase 3 & 4 Sentio Booster Campaign rewards are now available to claim!") is AlphaCategory.BOOSTER
+    def test_booster_claim_reminder(self):
+        # 真·Alpha Booster 领取提醒锚点（2076899886570913963，2026-07-14 Sentio）：
+        # 无 alpha 字样，但带 Discover>Booster>My Total Rewards 领取路径水印
+        assert classify_alpha("The Phase 3 & 4 Sentio Booster Campaign rewards are now available "
+                              "to claim! Where to Claim? Go to \u201cDiscover\u201d > \u201cBooster\u201d > "
+                              "\u201cMy Total Rewards\u201d > tap \u201cBatch Claim on Top Right\u201d") is AlphaCategory.BOOSTER
+
+    def test_booster_announcement_with_alpha_points(self):
+        # 真·Alpha Booster 参与公告锚点（2089261858742296845 TermMax）：门槛即消耗 Alpha 积分
+        assert classify_alpha("Participate in TermMax Booster Campaign\n\nJoin and share 2,000,000 "
+                              "TMX rewards.\nBinance users with 2+ Alpha Points are eligible to "
+                              "participate.") is AlphaCategory.BOOSTER
+
+    def test_booster_earn_rwa_family_not_alpha(self):
+        # 12-10 22:05 误报锚点（2131020088019210384）：钱包理财 Booster Earn 季（Unitas S4），
+        # 属 RWA/DeFi 收益加码产品线，与币安 Alpha 生态无关——同族 S2/S3、Bitway、XAUT 共 11 条
+        assert classify_alpha("Unitas Booster Earn Program Season 4 is brewing \U0001f37a Deposit USDT and "
+                              "share $100,000 in UP rewards with @UnitasLabs from tomorrow! Subscribe a "
+                              "minimum of 100 USDT in the Unitas USDT pool") is None
+        # 理财 Booster 中文族（2089694220550635952 Bitway 理财第五季）
+        assert classify_alpha("准备好Bitway Booster 理财第五季收益奖励了吗，申购至少100U即可享受年化收益率提升奖励") is None
+
+    def test_booster_generic_disclaimer_not_alpha(self):
+        # 12-10 22:05 误报锚点（2131027067512971717）：理财活动楼下的通用锁仓免责声明，
+        # 仅泛称 "the Booster Campaigns"，非 Alpha 帖
+        assert classify_alpha("@UnitasLabs DISCLAIMER: Tokens acquired through participation in the "
+                              "Booster Campaigns will be subject to a lock-up period immediately "
+                              "following the campaign.") is None
 
     def test_points_redemption(self):
         assert classify_alpha("The first Binance Alpha Points Redemption Event is now live!") is AlphaCategory.POINTS_REDEMPTION

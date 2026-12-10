@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Booster 规则按产品族分界收紧**：`booster` 须伴独立成词 alpha（真·Alpha Booster 公告 6/6 以「2+ Alpha Points」为参与门槛）或 Alpha 领取路径水印「My Total Rewards」（领取提醒帖 3/3 固定 boilerplate）才判「Booster 活动」。动因：12-10 22:05 卡把「Unitas Booster Earn Season 4」公告（2131020088019210384）及其楼下的通用锁仓免责声明回复（2131027067512971717）标成 ALPHA——钱包理财线的 Booster Earn/理财季（Unitas S2-S4、Bitway S5、XAUT 加码）与币安 Alpha 生态无关，属历史存量误报族。全量备份回归：真 Alpha Booster 9 条（6 公告+3 领取提醒）全保留，理财族含当日 2 条共 10 条剔除；替换 1 个旧断言用例（原测试引用的 Sentio 帖为截断文案，改为复刻全文含领取路径水印）+3 新用例（两类真锚点 / 理财族双向 / 泛免责声明）
 - **alpha 上下文词改词边界匹配**（12-07 收紧的第二层防线）：「积分兑换」「盲盒」两档的 alpha 上下文由裸子串 `"alpha" in txt` 改为独立成词匹配（`(?<![a-z0-9])alpha(?![a-z0-9])`，边界用 ASCII 字符类以免误伤「Alpha积分」无空格写法）；「积分」单独作上下文词废除。动因：RWAlpha 项目（RWA 理财活动，@RWAlphaHQ）名称子串含 "alpha"，12-10 16:05 其免责声明回复帖（2130915799665623049 "…Redemptions are"）冒充上下文再次误标，且混入活跃 Alpha 父帖集。全量备份回归：仅该 1 条被剔除（父帖集 11→10），其余 109 条推文分类逐一比对不变；+3 负向用例（RWAlpha 句柄/积分/盲盒三向冒充）+1 正向边界用例
 - **积分兑换规则收紧**（防 ALPHA 误标）：`redeem`/`redemption` 须伴随 `alpha`/`积分` 上下文才判「积分兑换」，照抄「盲盒」档既有防蹭词模式。误报锚点：2026-12-07 20:05 ONE PIECE 收藏卡帖 "physical redemption"（2129873586303459613）、2026-07-16 DeFi Skills 帖 "redeem rewards"（2077715863134998910）——均非 Alpha 生态却把整卡染红。历史备份全量回归：2 条真·Alpha Points 兑换公告保留，2 条误报排除，其余类别零波及；新增 3 个守护用例（误报文案 / Alpha Points / 积分 上下文）
 - **RSS 轮询退避**：两轮轮换间加 3s 等待（实盘 12-06 16:05 / 12-07 15:05 命中 429 时背靠背立即重试无意义）；失败路径测试同步 patch sleep 保持套件秒级

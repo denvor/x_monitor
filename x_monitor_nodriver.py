@@ -122,7 +122,12 @@ def classify_alpha(text: str) -> Optional[AlphaCategory]:
     # 且正文多含「空投/Alpha 积分」等蹭词，须先于空投类判定以防被抢走
     if "tge" in txt:
         return AlphaCategory.TGE
-    if "booster" in txt:
+    # 「booster」须伴独立成词的 alpha（参与公告皆以「2+ Alpha Points」为门槛）或
+    # Alpha Booster 领取路径水印「My Total Rewards」（领取提醒帖固定 boilerplate）。
+    # 钱包理财线的「Booster Earn/理财第X季」及活动楼下泛称免责声明不得蹭词
+    # （误报锚点：2026-12-10 Unitas Booster Earn S4 帖 2131020088019210384、
+    #  通用锁仓声明回复 2131027067512971717；历史同族误报共 11 条）
+    if "booster" in txt and (_has_alpha(txt) or "my total rewards" in txt):
         return AlphaCategory.BOOSTER
     # 「盲盒」须伴随独立成词的 alpha 上下文，防活动文案蹭词误报
     # （如 referral 礼品的"惊喜盲盒"；RWAlpha 项目名不算，见 _has_alpha）
