@@ -634,6 +634,8 @@ class TestMonitorReplyWiring:
         def fake_rss(handle, instances, proxy=None, with_replies=False):
             return reply_rows if with_replies else []
         monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle",
+                            lambda handle, proxy=None, with_replies=False: None)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda backup_dir, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda handle, items: None)
@@ -697,6 +699,8 @@ class TestMonitorReplyWiring:
             return [{"id": "500", "handle": "binancezh", "text": "新帖",
                      "link": "https://x.com/binancezh/status/500", "pub_time": ""}]
         monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle",
+                            lambda h, proxy=None, with_replies=False: None)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
@@ -834,10 +838,138 @@ class TestHydrateTweets:
 
     def test_meta_failure_falls_back_to_rss_row(self, monkeypatch):
         monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta", lambda tid, proxy: None)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta_fx", lambda tid, proxy: None)
         row = {"id": "7", "handle": "h", "text": "RSS 文本", "link": "https://x.com/h/status/7",
                "pub_time": "2026-12-04T07:46:13+00:00"}
         tweets = hydrate_tweets([row], proxy=None)
         assert tweets[0].text == "RSS 文本" and tweets[0].id == "7"
+
+    def test_fx_hydrator_used_when_syndication_down(self, monkeypatch):
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta", lambda tid, proxy: None)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta_fx",
+                            lambda tid, proxy: {"text": "fx 全文",
+                                                "created_at": "2026-12-11T11:25:00+00:00"})
+        row = {"id": "9", "handle": "h", "text": "截断", "link": "https://x.com/h/status/9",
+               "pub_time": "x"}
+        t = hydrate_tweets([row], proxy=None)[0]
+        assert t.text == "fx 全文" and t.pub_time == "2026-12-11T11:25:00+00:00"
+
+
+# ── fxtwitter 抽象层（v5.1） ────────────────────────────────────────
+
+
+import x_monitor_nodriver as xnx
+
+
+class TestFetchFxHandle:
+    """fetch_fx_handle → 行契约 [{id,handle,text,link,pub_time}]。fixture 为 2026-12-12 实抓。"""
+
+    def _body(self, *statuses):
+        return json.dumps({"code": 200, "results": list(statuses),
+                           "cursor": {"top": "T", "bottom": "B"}})
+
+    def _status(self, sid, handle="BinanceZH", **kw):
+        base = {"type": "status", "id": sid,
+                "url": f"https://x.com/{handle}/status/{sid}", "text": f"正文{sid}",
+                "created_at": "Fri Dec 11 11:25:00 +0000 2026",
+                "created_timestamp": "1796988300", "author": {"screen_name": handle}}
+        base.update(kw)
+        return base
+
+    def _fake_get(self, monkeypatch, bodies):
+        calls = []
+        def fake(url, proxy, timeout=None, tag="RSS"):
+            calls.append(url)
+            return bodies[len(calls) - 1] if len(calls) <= len(bodies) else bodies[-1]
+        monkeypatch.setattr("x_monitor_nodriver._rss_get", fake)
+        monkeypatch.setattr("x_monitor_nodriver.time.sleep", lambda s: None)
+        return calls
+
+    def test_rows_mapped_to_canonical_contract(self, monkeypatch):
+        self._fake_get(monkeypatch, [self._body(self._status("300"), self._status("200"))])
+        rows = xnx.fetch_fx_handle("binancezh", proxy=None)
+        assert [r["id"] for r in rows] == ["300", "200"]
+        r0 = rows[0]
+        assert r0["handle"] == "binancezh"          # 作者名统一小写（dc:creator 同义）
+        assert r0["pub_time"] == "2026-12-11T11:25:00+00:00"  # created_timestamp epoch 秒
+        assert r0["link"] == "https://x.com/BinanceZH/status/300"
+
+    def test_non_status_type_skipped(self, monkeypatch):
+        self._fake_get(monkeypatch, [self._body({"type": "trend", "id": "5"},
+                                                self._status("300"))])
+        assert [r["id"] for r in xnx.fetch_fx_handle("binancezh")] == ["300"]
+
+    def test_with_replies_adds_param(self, monkeypatch):
+        calls = self._fake_get(monkeypatch, [self._body(self._status("300"))])
+        xnx.fetch_fx_handle("binancezh", with_replies=True)
+        assert "include_replies=1" in calls[0]
+
+    def test_empty_or_bad_retries_then_none(self, monkeypatch):
+        calls = self._fake_get(monkeypatch, [self._body(), '{"code": 500, "results": []}'])
+        assert xnx.fetch_fx_handle("binancezh") is None
+        assert len(calls) == 2  # 公共实例上游抖动，轮内一次重试（实盘 12-12）
+
+    def test_network_none_retries_then_none(self, monkeypatch):
+        calls = self._fake_get(monkeypatch, [None])
+        assert xnx.fetch_fx_handle("binancezh") is None
+        assert len(calls) == 2
+
+
+class TestFetchTweetMetaFx:
+    def test_adapter_maps_syndication_shape(self, monkeypatch):
+        # 实抓 fixture：回复帖 2130915799665623049（replying_to 两字段须映射成 syndication 键，
+        # select_new_replies 依赖 in_reply_to_status_id_str 判父帖）
+        body = json.dumps({"code": 200, "tweet": {
+            "id": "2130915799665623049", "text": "DISCLAIMER: ...", "url": "u",
+            "replying_to": "BinanceWallet", "replying_to_status": "2130915434077831469",
+            "created_at": "Thu Dec 10 06:41:31 +0000 2026", "created_timestamp": "1796884891",
+            "author": {"screen_name": "BinanceWallet"}}})
+        monkeypatch.setattr("x_monitor_nodriver._rss_get",
+                            lambda url, proxy, timeout=None, tag="RSS": body)
+        meta = xnx.fetch_tweet_meta_fx("2130915799665623049")
+        assert meta["text"] == "DISCLAIMER: ..."
+        assert meta["in_reply_to_status_id_str"] == "2130915434077831469"
+        assert meta["in_reply_to_screen_name"] == "binancewallet"
+        assert meta["created_at"] == "2026-12-10T06:41:31+00:00"
+
+    def test_fail_returns_none(self, monkeypatch):
+        monkeypatch.setattr("x_monitor_nodriver._rss_get",
+                            lambda url, proxy, timeout=None, tag="RSS": None)
+        assert xnx.fetch_tweet_meta_fx("1") is None
+
+    def test_v2_status_payload_key(self, monkeypatch):
+        """/2/status 载荷键是 "status"（12-12 实抓两键并存），别名路由用 "tweet"。"""
+        body = json.dumps({"code": 200, "status": {
+            "id": "2131343673032163525", "text": "fx v2 全文",
+            "created_timestamp": "1797030000", "author": {"screen_name": "BinanceWallet"}}})
+        monkeypatch.setattr("x_monitor_nodriver._rss_get",
+                            lambda url, proxy, timeout=None, tag="RSS": body)
+        meta = xnx.fetch_tweet_meta_fx("2131343673032163525")
+        assert meta["text"] == "fx v2 全文"
+        assert "in_reply_to_status_id_str" not in meta  # 非回复帖不带该键
+
+
+class TestChannelAbstraction:
+    def test_nitter_channel_delegates(self, monkeypatch):
+        seen = {}
+        def fake(handle, instances, proxy=None, with_replies=False):
+            seen.update(locals()); return [{"id": "1"}]
+        monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake)
+        ch = xnx.NitterChannel(["a.example", "b.example"], "http://p")
+        rows = ch.fetch("binancezh", with_replies=True)
+        assert rows == [{"id": "1"}] and seen["instances"] == ["a.example", "b.example"] \
+            and seen["with_replies"] is True and ch.log_tag == "RSS"
+
+    def test_fx_channel_delegates(self, monkeypatch):
+        seen = {}
+        def fake(handle, proxy=None, with_replies=False):
+            seen.update(locals()); return [{"id": "2"}]
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle", fake)
+        ch = xnx.FxChannel("http://p")
+        assert ch.fetch("h", with_replies=True) == [{"id": "2"}]
+        assert {k: seen[k] for k in ("handle", "proxy", "with_replies")} == \
+            {"handle": "h", "proxy": "http://p", "with_replies": True}
+        assert ch.log_tag == "FX"
 
 
 class TestConfigRss:
@@ -872,7 +1004,8 @@ class TestMonitorRssWiring:
         base.update(kw)
         return SimpleNamespace(**base)
 
-    def _mk(self, tmp_path, monkeypatch, cache_data, *, rows_by_kind=None, rss_error=False):
+    def _mk(self, tmp_path, monkeypatch, cache_data, *, rows_by_kind=None, rss_error=False,
+            fx_rows_by_kind=None):
         cache = Cache(str(tmp_path / "cache.json")); cache._data = dict(cache_data)
         sent = []
         notifier = FeishuNotifier("id", "secret", "chat")
@@ -885,6 +1018,12 @@ class TestMonitorRssWiring:
                 return None
             return rows_by_kind.get("replies" if with_replies else "timeline")
         monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
+
+        def fake_fx(handle, proxy=None, with_replies=False):
+            if fx_rows_by_kind is None:
+                return None
+            return fx_rows_by_kind.get("replies" if with_replies else "timeline")
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle", fake_fx)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
@@ -899,9 +1038,11 @@ class TestMonitorRssWiring:
                 "link": f"https://x.com/{handle}/status/{sid}",
                 "pub_time": "2026-12-04T07:46:13+00:00"}
 
-    def _run(self, tmp_path, monkeypatch, *, cache_data, rows_by_kind=None, rss_error=False, cfg=None):
+    def _run(self, tmp_path, monkeypatch, *, cache_data, rows_by_kind=None, rss_error=False,
+             cfg=None, fx_rows_by_kind=None):
         cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data,
-                                         rows_by_kind=rows_by_kind, rss_error=rss_error)
+                                         rows_by_kind=rows_by_kind, rss_error=rss_error,
+                                         fx_rows_by_kind=fx_rows_by_kind)
         asyncio.run(Monitor(self._cfg(**(cfg or {})), cache, notifier).run())
         return cache, sent
 
@@ -939,6 +1080,8 @@ class TestMonitorRssWiring:
         notifier = FeishuNotifier("id", "secret", "chat")
         notifier._post = lambda mt, c: sent.append((mt, c)) or True
         monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle", fake_rss)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle",
+                            lambda h, proxy=None, with_replies=False: None)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents", lambda d, now: {})
         asyncio.run(Monitor(self._cfg(handles=["binancezh", "w"]), cache, notifier).run())
         assert sent == []
@@ -963,6 +1106,38 @@ class TestMonitorRssWiring:
         card = json.loads(sent[0][1])
         contents = "\n".join(_md_contents(card))
         assert "Alpha 帖新回复" in contents and "status/200" in contents
+        assert cache.get("binancezh:replies") == "200"
+
+    # —— v5.1 双通道抽象 ——
+
+    def test_nitter_dead_fx_channel_rescues_round(self, tmp_path, monkeypatch):
+        """RSS 全灭 → FxChannel 降级取行，本轮照常推帖且不得触发全灭告警。"""
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
+                                rows_by_kind=None,
+                                fx_rows_by_kind={"timeline": [self._row(500)]})
+        assert len(sent) == 1
+        card = json.loads(sent[0][1])
+        assert card["header"]["template"] != "orange"
+        assert "status/500" in "\n".join(_md_contents(card))
+        assert cache.get("binancezh") == "500"
+
+    def test_fx_empty_channel_fallthrough_and_dual_dead_alert_wording(self, tmp_path, monkeypatch):
+        """两通道皆 None → 告警文案须点名 fxtwitter（双链路失效语义）。"""
+        cache, sent = self._run(tmp_path, monkeypatch, cache_data={"binancezh": "400"},
+                                rows_by_kind=None, fx_rows_by_kind=None)
+        body = "\n".join(_md_contents(json.loads(sent[0][1])))
+        assert "fxtwitter" in body and "链路" in json.loads(sent[0][1])["header"]["title"]["content"]
+
+    def test_reply_rows_via_fx_when_rss_replies_dead(self, tmp_path, monkeypatch):
+        """主 feed 走 nitter、回复 feed nitter 只有 timeline 有数据 → 回复由 fx 补位。"""
+        rows_by_kind = {"timeline": [self._row(400)]}  # nitter：replies 键缺失→None（判死）
+        cache, sent = self._run(tmp_path, monkeypatch,
+                                cache_data={"binancezh": "400", "binancezh:replies": "150"},
+                                rows_by_kind=rows_by_kind,
+                                fx_rows_by_kind={"timeline": [self._row(999)],
+                                                 "replies": [self._row(200)]})
+        contents = "\n".join(_md_contents(json.loads(sent[0][1])))
+        assert "status/200" in contents and "status/999" not in contents
         assert cache.get("binancezh:replies") == "200"
 
 
@@ -1046,6 +1221,8 @@ class TestAlertGuidanceAndDedup:
         notifier._post = lambda mt, c: sent.append((mt, c)) or True
         monkeypatch.setattr("x_monitor_nodriver.fetch_rss_handle",
                             lambda h, i, proxy=None, with_replies=False: None)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_fx_handle",
+                            lambda h, proxy=None, with_replies=False: None)
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents", lambda d, now: {})
         asyncio.run(Monitor(config, cache, notifier).run())
         return cache, sent

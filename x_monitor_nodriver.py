@@ -354,8 +354,9 @@ RSS_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 _DC_NS = "{http://purl.org/dc/elements/1.1/}"
 
 
-def _rss_get(url: str, proxy: Optional[str], timeout: int = RSS_GET_TIMEOUT) -> Optional[str]:
-    """GET 单个 RSS 页（可走代理）。任何失败返回 None，由调用方轮换实例。"""
+def _rss_get(url: str, proxy: Optional[str], timeout: int = RSS_GET_TIMEOUT,
+             tag: str = "RSS") -> Optional[str]:
+    """GET 单个公开 API/RSS 页（可走代理）。任何失败返回 None，由调用方轮换/降级。"""
     try:
         handlers = []
         if proxy:
@@ -365,7 +366,7 @@ def _rss_get(url: str, proxy: Optional[str], timeout: int = RSS_GET_TIMEOUT) -> 
         with opener.open(req, timeout=timeout) as resp:
             return resp.read().decode("utf-8", "replace")
     except Exception as e:
-        log(f"[RSS] 请求失败 {url}: {e}")
+        log(f"[{tag}] 请求失败 {url}: {e}")
         return None
 
 
@@ -434,6 +435,8 @@ def hydrate_tweets(rows: list[dict], proxy: Optional[str] = None) -> list[Tweet]
     for r in rows:
         text, pub = r["text"], r["pub_time"]
         meta = fetch_tweet_meta(r["id"], proxy)
+        if not (meta and meta.get("text")):
+            meta = fetch_tweet_meta_fx(r["id"], proxy)  # 实盘 12-12：syndication 连超两次
         if meta and meta.get("text"):
             text = meta["text"]
             created = (meta.get("created_at") or "").replace("Z", "+00:00")
@@ -444,6 +447,110 @@ def hydrate_tweets(rows: list[dict], proxy: Optional[str] = None) -> list[Tweet]
                     pub = created
         out.append(Tweet(id=r["id"], text=text, link=r["link"], pub_time=pub))
     return out
+
+
+# ── FXTwitter Channel ──────────────────────────────────────────────
+# fxtwitter（FxEmbed，MIT 开源，api.fxtwitter.com）：服务端以自有账号池免登录读 X 的
+# JSON 网关。公共实例上游抖动大（实盘 2026-12-12：200/500/404/断连交替），不任主通道，
+# 定位两条：Nitter 全灭轮的降级时间线；syndication 单条失败时的第二补全源。
+
+FX_BASE = "https://api.fxtwitter.com"
+FX_TIMEOUT = 20
+
+
+def _fx_get_json(url: str, proxy: Optional[str], timeout: int) -> Optional[dict]:
+    body = _rss_get(url, proxy, timeout=timeout, tag="FX")
+    try:
+        return json.loads(body) if body else None
+    except ValueError:
+        return None
+
+
+def _fx_row(t: dict) -> Optional[dict]:
+    """fxtwitter status 对象 → 行契约（与 parse_rss 输出同形，新→旧序由上游保证）。"""
+    rid = str(t.get("id") or "")
+    if not rid.isdigit():
+        return None
+    handle = ((t.get("author") or {}).get("screen_name") or "").lower()
+    pub = ""
+    try:  # created_timestamp（epoch 秒字符串）优先，created_at RFC1123 兜底
+        pub = datetime.fromtimestamp(int(t["created_timestamp"]), timezone.utc).isoformat()
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        try:
+            pub = email.utils.parsedate_to_datetime(t.get("created_at") or "").isoformat()
+        except (TypeError, ValueError):
+            pass
+    return {"id": rid, "handle": handle, "text": t.get("text") or "",
+            "link": t.get("url") or (f"https://x.com/{handle}/status/{rid}" if handle else ""),
+            "pub_time": pub}
+
+
+def fetch_fx_handle(handle: str, proxy: Optional[str] = None,
+                    with_replies: bool = False) -> Optional[list[dict]]:
+    """fxtwitter 时间线 /2/profile/{handle}/statuses，降级通道。
+
+    空结果 / 非 200 / 网络失败判通道失败（与 fetch_rss_handle 语义一致）；
+    轮内重试一次对冲上游账号池抖动（12-12 实测 500/404 间歇复现）。
+    """
+    url = f"{FX_BASE}/2/profile/{handle.lower()}/statuses"
+    if with_replies:
+        url += "?include_replies=1"
+    for rnd in (1, 2):
+        if rnd == 2:
+            time.sleep(2)
+        d = _fx_get_json(url, proxy, FX_TIMEOUT)
+        if d and d.get("code") == 200:
+            rows = [row for row in (_fx_row(t) for t in d.get("results", [])
+                                    if t.get("type") == "status") if row]
+            if rows:
+                log(f"[FX] @{handle}{' 回复' if with_replies else ''}: {len(rows)} 条（fxtwitter 降级）")
+                return rows
+    return None
+
+
+def fetch_tweet_meta_fx(tweet_id: str, proxy: Optional[str] = None) -> Optional[dict]:
+    """fxtwitter 单条 /2/status/{id} → syndication 同款元数据键（in_reply_to_* 供父帖判定）。
+
+    载荷键 v2 为 "status"、别名路由为 "tweet"（12-12 实抓两键并存），皆容。"""
+    d = _fx_get_json(f"{FX_BASE}/2/status/{tweet_id}", proxy, 8) or {}
+    t = d.get("status") or d.get("tweet") or {}
+    if not t.get("text"):
+        return None
+    meta = {"text": t["text"]}
+    try:
+        meta["created_at"] = datetime.fromtimestamp(int(t["created_timestamp"]), timezone.utc).isoformat()
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        meta["created_at"] = ""
+    if t.get("replying_to_status"):
+        meta["in_reply_to_status_id_str"] = str(t["replying_to_status"])
+        meta["in_reply_to_screen_name"] = (t.get("replying_to") or "").lower()
+    return meta
+
+
+# ── Channel Abstraction ────────────────────────────────────────────
+# 通道 = 「fetch(handle, with_replies) → 行契约列表 | None」的鸭子类型；
+# Monitor 按列表序依次问行（Nitter 主、FX 降级），新通道在此注册。
+
+
+class NitterChannel:
+    log_tag = "RSS"
+
+    def __init__(self, instances: list[str], proxy: Optional[str]):
+        self.instances = instances
+        self.proxy = proxy
+
+    def fetch(self, handle: str, with_replies: bool = False) -> Optional[list[dict]]:
+        return fetch_rss_handle(handle, self.instances, self.proxy, with_replies=with_replies)
+
+
+class FxChannel:
+    log_tag = "FX"
+
+    def __init__(self, proxy: Optional[str]):
+        self.proxy = proxy
+
+    def fetch(self, handle: str, with_replies: bool = False) -> Optional[list[dict]]:
+        return fetch_fx_handle(handle, self.proxy, with_replies=with_replies)
 
 
 def _parse_proxy(value: Optional[str]) -> Optional[str]:
@@ -760,10 +867,13 @@ class Monitor:
         self.config = config
         self.cache = cache
         self.notifier = notifier
+        # 通道优先级序：Nitter RSS 主，fxtwitter 降级（v5.1 双通道抽象）
+        self.channels = [NitterChannel(config.rss_instances, config.proxy),
+                         FxChannel(config.proxy)]
 
     async def run(self) -> None:
         log("=" * 50)
-        log("🚀 X Monitor 启动 (RSS)")
+        log("🚀 X Monitor 启动 (RSS→FX 双通道)")
 
         start_time = time.time()
         all_results: list[AccountResult] = []
@@ -805,6 +915,8 @@ class Monitor:
                     fails = 0
                     for r in candidates:
                         meta = fetch_tweet_meta(r["selfId"], self.config.proxy)
+                        if meta is None:
+                            meta = fetch_tweet_meta_fx(r["selfId"], self.config.proxy)
                         if meta is None:
                             fails += 1
                             if fails >= 3:  # 连续失败判接口不可用，剩余候选留缝隙下轮
@@ -853,13 +965,14 @@ class Monitor:
                     f"（<{ALERT_SUPPRESS_SECONDS // 3600}h 窗口），本次抑制")
             else:
                 detail = (
-                    "全部 RSS 实例两轮轮换后均失败，本轮未获取到任何时间线数据。\n"
+                    "Nitter RSS 全部实例两轮轮换失败，fxtwitter 降级通道（含一次重试）亦未取到时间线，"
+                    "本轮无任何数据。\n"
                     f"已试实例：{', '.join(self.config.rss_instances) or '(未配置)'}\n\n"
                     "处理指引：\n"
                     "1. 确认代理连通（经代理 curl https://{实例}/binancezh/rss 是否出条目）\n"
                     "2. 找新实例：https://status.d420.de 社区状态页，或 https://twiiit.com 自动跳转\n"
                     "3. 更新 config.ini `[rss] instances`（逗号分隔轮换）——下一轮即生效，无需重启")
-                if self.notifier.send_alert("⚠️ X 抓取链路失效（RSS 实例全灭）", detail):
+                if self.notifier.send_alert("⚠️ X 抓取链路失效（RSS/FX 双通道全灭）", detail):
                     self.cache.update("_alert_ts", str(now_ts))
                     self.cache.save()
 
@@ -873,13 +986,9 @@ class Monitor:
     async def _check_account(self, handle: str) -> AccountResult:
         log(f"\n{'='*50}")
         log(f"Checking @{handle}...")
-        try:
-            rows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy)
-        except Exception as e:
-            log(f"[RSS] @{handle}: 异常 {e}")
-            return AccountResult(handle=handle, status=FetchStatus.FAIL)
+        ch, rows = self._fetch_rows(handle)
         if rows is None:
-            log(f"[RSS] @{handle}: 实例全部不可用")
+            log(f"[FEED] @{handle}: RSS/FX 双通道均取行失败")
             return AccountResult(handle=handle, status=FetchStatus.FAIL)
 
         cached_id = self.cache.get(handle)
@@ -887,18 +996,33 @@ class Monitor:
             new_rows = [r for r in rows if int(r["id"]) > int(cached_id)]
         else:
             new_rows = rows[: self.config.fetch_count]  # 首跑限窗，防历史刷屏
-        log(f"   [DEDUP] @{handle}: rss={len(rows)}, new={len(new_rows)}")
+        log(f"   [DEDUP] @{handle}: feed={len(rows)}({ch.log_tag}), new={len(new_rows)}")
         tweets = hydrate_tweets(new_rows, self.config.proxy) if new_rows else []
         if tweets:
             _backup_tweets(handle, tweets)
         return AccountResult(handle=handle, tweets=tweets)
 
+    def _fetch_rows(self, handle: str, with_replies: bool = False):
+        """按通道序取行（RSS 主、FX 降级）。返回 (通道, 行)；全失败 (None, None)。
+
+        通道返回 None 判该通道死（空列表视为成功但无行，保持 v5.0 健康空轮语义）；
+        通道抛异常记日志后继续降级。
+        """
+        for ch in self.channels:
+            try:
+                rows = ch.fetch(handle, with_replies=with_replies)
+            except Exception as e:
+                log(f"[{ch.log_tag}] @{handle}: 异常 {e}")
+                rows = None
+            if rows is not None:
+                return ch, rows
+        return None, None
+
     async def _fetch_reply_rows(self, handle: str) -> "tuple[list[dict], FetchStatus]":
-        """回复候选：with_replies RSS feed（失败即本轮跳过，不拖垮新帖链路）。"""
-        rrows = fetch_rss_handle(handle, self.config.rss_instances, self.config.proxy,
-                                 with_replies=True)
+        """回复候选：with_replies feed（RSS 主、FX 降级；皆挂仅本轮跳过，不拖垮新帖链路）。"""
+        _ch, rrows = self._fetch_rows(handle, with_replies=True)
         if rrows is None:
-            log(f"[RSS] @{handle} 回复：实例不可用，本轮跳过")
+            log(f"[REPLIES] @{handle} 回复：RSS/FX 均不可用，本轮跳过")
             return [], FetchStatus.FAIL
         return [{"selfId": r["id"], "selfHandle": r["handle"] or handle,
                  "selfLink": r["link"], "text": r["text"], "pubTime": r["pub_time"]}
