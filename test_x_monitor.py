@@ -642,6 +642,8 @@ class TestMonitorReplyWiring:
         monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta",
                             lambda tid, proxy: {"in_reply_to_status_id_str": meta_parent,
                                                 "in_reply_to_screen_name": "binancezh"})
+        # 防外联（评审 12-12）：syndication 桩恒非 None，fx 第二源不应被真实调用
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta_fx", lambda tid, proxy: None)
         asyncio.run(Monitor(config, cache, notifier).run())
         return cache, sent
 
@@ -704,6 +706,9 @@ class TestMonitorReplyWiring:
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
+        # 防外联（评审 12-12）：两补全源桩死，hydrate 沿用行文本兜底（本用例原行为即如此）
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta", lambda tid, proxy: None)
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta_fx", lambda tid, proxy: None)
         asyncio.run(Monitor(config, cache, notifier).run())
         assert any(m == "interactive" and "status/500" in c for m, c in sent)
 
@@ -1005,7 +1010,7 @@ class TestMonitorRssWiring:
         return SimpleNamespace(**base)
 
     def _mk(self, tmp_path, monkeypatch, cache_data, *, rows_by_kind=None, rss_error=False,
-            fx_rows_by_kind=None):
+            fx_rows_by_kind=None, meta=None, fx_meta=None):
         cache = Cache(str(tmp_path / "cache.json")); cache._data = dict(cache_data)
         sent = []
         notifier = FeishuNotifier("id", "secret", "chat")
@@ -1027,10 +1032,12 @@ class TestMonitorRssWiring:
         monkeypatch.setattr("x_monitor_nodriver.find_alpha_parents",
                             lambda d, now: {"100": {"handle": "binancezh", "text": "Alpha 主推文"}})
         monkeypatch.setattr("x_monitor_nodriver._backup_tweets", lambda h, items: None)
-        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta",
-                            lambda tid, proxy: {"in_reply_to_status_id_str": "100",
-                                                "in_reply_to_screen_name": "binancezh",
-                                                "text": "完整正文", "created_at": "2026-12-04T07:46:13.000Z"})
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta", meta or (
+            lambda tid, proxy: {"in_reply_to_status_id_str": "100",
+                                "in_reply_to_screen_name": "binancezh",
+                                "text": "完整正文", "created_at": "2026-12-04T07:46:13.000Z"}))
+        monkeypatch.setattr("x_monitor_nodriver.fetch_tweet_meta_fx",
+                            fx_meta or (lambda tid, proxy: None))
         return cache, sent, notifier
 
     def _row(self, sid, handle="binancezh"):
@@ -1039,10 +1046,11 @@ class TestMonitorRssWiring:
                 "pub_time": "2026-12-04T07:46:13+00:00"}
 
     def _run(self, tmp_path, monkeypatch, *, cache_data, rows_by_kind=None, rss_error=False,
-             cfg=None, fx_rows_by_kind=None):
+             cfg=None, fx_rows_by_kind=None, meta=None, fx_meta=None):
         cache, sent, notifier = self._mk(tmp_path, monkeypatch, cache_data,
                                          rows_by_kind=rows_by_kind, rss_error=rss_error,
-                                         fx_rows_by_kind=fx_rows_by_kind)
+                                         fx_rows_by_kind=fx_rows_by_kind,
+                                         meta=meta, fx_meta=fx_meta)
         asyncio.run(Monitor(self._cfg(**(cfg or {})), cache, notifier).run())
         return cache, sent
 
@@ -1139,6 +1147,29 @@ class TestMonitorRssWiring:
         contents = "\n".join(_md_contents(json.loads(sent[0][1])))
         assert "status/200" in contents and "status/999" not in contents
         assert cache.get("binancezh:replies") == "200"
+
+    def test_reply_meta_via_fx_when_syndication_down(self, tmp_path, monkeypatch):
+        """回复候选循环第二源（评审 12-12 补）：syndication 返 None → fx 父帖 meta 补位，照常推送并推水位。"""
+        cache, sent = self._run(tmp_path, monkeypatch,
+                                cache_data={"binancezh": "400", "binancezh:replies": "150"},
+                                rows_by_kind={"timeline": [self._row(400)],
+                                              "replies": [self._row(200)]},
+                                meta=lambda tid, proxy: None,
+                                fx_meta=lambda tid, proxy: {"in_reply_to_status_id_str": "100",
+                                                            "in_reply_to_screen_name": "binancezh"})
+        assert len(sent) == 1
+        contents = "\n".join(_md_contents(json.loads(sent[0][1])))
+        assert "Alpha 帖新回复" in contents and "status/200" in contents
+        assert cache.get("binancezh:replies") == "200"
+
+    def test_reply_meta_both_sources_dead_holds_watermark(self, tmp_path, monkeypatch):
+        """syndication 与 fx 皆 None → 候选未解析：不推回复、水位不动，留缝下轮重试。"""
+        cache, sent = self._run(tmp_path, monkeypatch,
+                                cache_data={"binancezh": "400", "binancezh:replies": "150"},
+                                rows_by_kind={"timeline": [self._row(400)],
+                                              "replies": [self._row(200)]},
+                                meta=lambda tid, proxy: None)
+        assert sent == [] and cache.get("binancezh:replies") == "150"
 
 
 class TestNoBrowserStack:

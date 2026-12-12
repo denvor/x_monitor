@@ -93,8 +93,8 @@
  │     ├─ FX 降级：GET api.fxtwitter.com/2/profile/{handle}/statuses（公共实例上游抖动，轮内重试一次）
  │     ├─ 命中（≤20 条，新→旧）→ 数值水位去重（首跑限 fetch_count 条）
  │     ├─ 新帖逐条 syndication 补全整正文（失败走 fxtwitter /2/status 第二源，再无则沿用行文本兜底）
-│     ├─ 写入 backup/（每帖一个 JSON）
-│     └─ 双通道皆 None → 本账号记 FAIL（无浏览器回退，v5.0 起）
+ │     ├─ 写入 backup/（每帖一个 JSON）
+ │     └─ 双通道皆 None → 本账号记 FAIL（无浏览器回退，v5.0 起）
  │
  ├─▶ Alpha 楼内回复监控（复用同实例池）
  │     ├─ GET /{handle}/with_replies/rss → 候选行（自回复+跨号互回天然覆盖）
